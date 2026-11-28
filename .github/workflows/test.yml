@@ -118,7 +118,7 @@ jobs:
         VERSION="${{ steps.get_version.outputs.VERSION }}"
         # Extract the section for this version from CHANGELOG.md
         awk -v ver="## [$VERSION]" '
-          $0 ~ ver {p=1; next}
+          index($0, ver) == 1 {p=1; next}
           /^## \[/ && p {exit}
           p {print}
         ' CHANGELOG.md > release_notes.txt
