@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-11-28
+
+### Added
+- Transport retries in `_make_request_raw` for GET requests: connection errors (including
+  `ConnectionResetError` / "Connection aborted"), connect and read timeouts, bodies cut off
+  mid-read (`ChunkedEncodingError`), and HTTP 429/500/502/503/504 are retried with
+  exponential backoff and jitter. `Retry-After` (seconds or HTTP-date) is honoured on 429
+  and 503. 401/403/404 and other 4xx responses, and non-GET requests, are never retried.
+  Each retry is logged at WARNING with the retry number, error and wait.
+- New `AppStoreConnectAPI` constructor arguments: `max_retries=3` (`0` disables retries),
+  `backoff_factor=1.0`, `timeout=30.0` and `max_retry_wait=60.0`.
+- `get_report_bytes(report_date, report_type, report_subtype, frequency, version)`: the
+  gunzipped report as bytes, unfiltered and untyped, raising on any non-200 or bad gzip.
+  Supports SALES (1_1) and SUBSCRIPTION / SUBSCRIPTION_EVENT / SUBSCRIBER (1_4).
+- `get_sales_report()` keyword-only options: `dtype` (passed to `pandas.read_csv`, so
+  `dtype=str` keeps values like `"0.70"` as text), `apply_app_filter` (default `True`;
+  `False` returns every row), and `version`.
+
+### Changed
+- When retries run out, the same exceptions are raised as in 1.0.5, so callers see no API
+  change. A request that used to fail at once on a transient error may now take a few
+  seconds longer before failing; pass `max_retries=0` for the old behaviour.
+
 ## [1.0.5] - 2025-01-16
 
 ### Fixed

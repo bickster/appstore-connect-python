@@ -17,6 +17,7 @@ A comprehensive Python client for the Apple App Store Connect API, providing sim
 - 🚀 **Batch Operations** - Update multiple apps simultaneously
 - 🔐 **Secure Authentication** - JWT ES256 token-based auth
 - ⚡ **Smart Rate Limiting** - Automatic handling of API limits (50 requests/hour)
+- 🔁 **Transport Retries** - GETs retry connection resets, timeouts and 429/5xx with backoff
 - 🐼 **Pandas Integration** - DataFrames for easy data manipulation
 - ✅ **Type Hints** - Full type support for better IDE experience
 
@@ -149,6 +150,41 @@ batch_updates = {
 results = manager.batch_update_apps(batch_updates)
 ```
 
+### Retries and Timeouts
+
+GET requests are retried with exponential backoff and jitter after a connection error
+(including a connection reset), a timeout, or HTTP 429/500/502/503/504. On 429 and 503 a
+`Retry-After` header sets the wait. 401, 403, 404 and other 4xx responses are never
+retried, and neither are POST or PATCH requests. Each retry is logged at WARNING. When the
+retries run out, the same exceptions are raised as before.
+
+```python
+client = AppStoreConnectAPI(
+    key_id="your_key_id",
+    issuer_id="your_issuer_id",
+    private_key_path="/path/to/AuthKey_XXXXXX.p8",
+    vendor_number="your_vendor_number",
+    max_retries=3,        # default; 0 disables retries
+    backoff_factor=1.0,   # waits ~1s, 2s, 4s (+ jitter)
+    timeout=30.0,         # per request, in seconds
+    max_retry_wait=60.0,  # a longer Retry-After is raised, not waited out
+)
+```
+
+### Raw and Exactly-Typed Reports
+
+`get_sales_report()` lets pandas guess column types and, if the client has `app_ids`,
+keeps only those apps' rows. When the numbers must be exact, opt out:
+
+```python
+# Keep every value as text ("0.70" stays "0.70") and keep every row
+df = client.get_sales_report(yesterday, dtype=str, apply_app_filter=False)
+
+# Or take the decompressed TSV and parse it yourself; any non-200 raises
+raw = client.get_report_bytes(yesterday, "SALES")                 # version 1_1
+raw = client.get_report_bytes(yesterday, "SUBSCRIPTION_EVENT")    # version 1_4
+```
+
 ### DataFrame Operations
 ```python
 # Get sales data and calculate weekly totals
@@ -201,7 +237,7 @@ except ValidationError as e:
 
 1. **Reuse client instances** - Create once and reuse for multiple requests
 2. **Use smart fetching** - Let the client optimize API calls for date ranges
-3. **Handle rate limits** - Built-in retry logic, but be mindful of usage
+3. **Handle rate limits** - Transient failures and 429s are retried, but be mindful of usage
 4. **Leverage DataFrames** - Use pandas operations for data analysis
 5. **Secure credentials** - Never commit credentials to version control
 

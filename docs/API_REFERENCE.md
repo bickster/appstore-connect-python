@@ -16,7 +16,11 @@ AppStoreConnectAPI(
     issuer_id: str,
     private_key_path: Union[str, Path],
     vendor_number: str,
-    app_ids: Optional[List[str]] = None
+    app_ids: Optional[List[str]] = None,
+    max_retries: int = 3,
+    backoff_factor: float = 1.0,
+    timeout: float = 30.0,
+    max_retry_wait: float = 60.0,
 )
 ```
 
@@ -26,9 +30,23 @@ AppStoreConnectAPI(
 - `private_key_path`: Path to your .p8 private key file
 - `vendor_number`: Your vendor number for sales reports
 - `app_ids`: Optional list of app IDs to filter reports
+- `max_retries`: Retries for a GET after a connection error (including a connection
+  reset), a timeout, a body cut off mid-read, or HTTP 429/500/502/503/504. `0` disables
+  retries. Other methods and other 4xx statuses (401, 403, 404, ...) are never retried.
+- `backoff_factor`: Base of the exponential backoff in seconds. Retry *n* waits about
+  `backoff_factor * 2 ** (n - 1)` seconds plus up to 50% jitter.
+- `timeout`: Per-request timeout in seconds.
+- `max_retry_wait`: Longest single wait in seconds. On 429 and 503 a `Retry-After` header
+  sets the wait; one longer than this is not waited out, and the error is raised at once.
+
+Each retry is logged at WARNING on the `appstore_connect.client` logger with the retry
+number, the error and the wait. When the retries run out, the same exception is raised as
+without retries (`AppStoreConnectError("Request failed: ...")`, `RateLimitError`, or
+`AppStoreConnectError("API Error 5xx: ...")`).
 
 **Raises:**
-- `ValidationError`: If required parameters are missing or private key file doesn't exist
+- `ValidationError`: If required parameters are missing, the private key file doesn't
+  exist, or a retry argument is out of range
 
 #### Sales Reporting Methods
 
@@ -39,7 +57,11 @@ get_sales_report(
     report_date: Union[datetime, date],
     report_type: str = "SALES",
     report_subtype: str = "SUMMARY",
-    frequency: str = "DAILY"
+    frequency: str = "DAILY",
+    *,
+    dtype: Any = None,
+    apply_app_filter: bool = True,
+    version: Optional[str] = None,
 ) -> pd.DataFrame
 ```
 
@@ -50,13 +72,56 @@ Fetch sales report for a specific date.
 - `report_type`: SALES, SUBSCRIPTION, SUBSCRIPTION_EVENT, or SUBSCRIBER
 - `report_subtype`: SUMMARY or DETAILED
 - `frequency`: DAILY, WEEKLY, MONTHLY, or YEARLY
+- `dtype` *(keyword only)*: Passed to `pandas.read_csv`. `dtype=str` keeps every column as
+  text, so money such as `"0.70"` and dates are not turned into floats. Default: pandas
+  infers the types.
+- `apply_app_filter` *(keyword only)*: When `True` (default) and the client has `app_ids`,
+  only rows for those apps are kept. Pass `False` for every row.
+- `version` *(keyword only)*: Report version; defaults to `1_1` for SALES and `1_4` for
+  the subscription reports.
 
-**Returns:** DataFrame containing the report data
+**Returns:** DataFrame containing the report data. A non-200 response that is not an
+error status returns an empty DataFrame; use `get_report_bytes()` if that should raise.
 
 **Example:**
 ```python
 from datetime import date
 sales_df = api.get_sales_report(date.today())
+
+# Exact text values, every row
+raw_df = api.get_sales_report(date.today(), dtype=str, apply_app_filter=False)
+```
+
+##### get_report_bytes()
+
+```python
+get_report_bytes(
+    report_date: Union[datetime, date],
+    report_type: str = "SALES",
+    report_subtype: str = "SUMMARY",
+    frequency: str = "DAILY",
+    version: Optional[str] = None,
+) -> bytes
+```
+
+Fetch a sales report as raw, gunzipped bytes (tab-separated text with a header row), for
+callers that parse the report themselves. Nothing is filtered, no types are guessed, and
+every failure raises. Supports SALES (`1_1`) and SUBSCRIPTION / SUBSCRIPTION_EVENT /
+SUBSCRIBER (`1_4`); `version` overrides the default.
+
+**Raises:**
+- `NotFoundError`: The report does not exist (e.g. not generated yet)
+- `AuthenticationError`, `PermissionError`, `RateLimitError`: As for any request
+- `AppStoreConnectError`: Any other non-200 response, a transport failure after retries,
+  or a body that is not valid gzip
+
+**Example:**
+```python
+import io
+import pandas as pd
+
+raw = api.get_report_bytes(date(2026, 11, 27), "SUBSCRIPTION_EVENT")
+df = pd.read_csv(io.BytesIO(raw), sep="\t", dtype=str, keep_default_na=False)
 ```
 
 ##### get_subscription_report()
