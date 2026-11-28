@@ -29,6 +29,13 @@ else:
 TEST_DATA_DIR = Path(__file__).parent / "test_data"
 
 
+@pytest.fixture(autouse=True)
+def retry_sleep():
+    """Skip the real waits between request retries; record them instead."""
+    with patch("appstore_connect.client._sleep") as mock_sleep:
+        yield mock_sleep
+
+
 @pytest.fixture
 def api_credentials():
     """Provide test API credentials."""

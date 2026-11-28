@@ -8,12 +8,15 @@ metadata management operations.
 
 import jwt
 import time
+import random
 import requests
 from datetime import datetime, timedelta, timezone, date
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Union, Any
 import gzip
 import io
+import zlib
 import pandas as pd
 from ratelimit import limits, sleep_and_retry
 import logging
@@ -26,6 +29,58 @@ from .exceptions import (
     NotFoundError,
     PermissionError,
 )
+
+logger = logging.getLogger(__name__)
+
+# Indirection so tests can skip the real waits.
+_sleep = time.sleep
+
+# HTTP statuses worth retrying: rate limiting and transient server/gateway errors.
+RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+
+# Statuses whose Retry-After header is honoured.
+RETRY_AFTER_STATUS_CODES = frozenset({429, 503})
+
+# Transport failures worth retrying. ConnectionError covers a connection reset
+# ("Connection aborted.", ConnectionResetError(54, ...)) and ConnectTimeout;
+# Timeout covers ReadTimeout; ChunkedEncodingError covers a body cut off mid-read.
+RETRYABLE_EXCEPTIONS = (
+    requests.exceptions.ConnectionError,
+    requests.exceptions.Timeout,
+    requests.exceptions.ChunkedEncodingError,
+)
+
+# Default report version per report type.
+REPORT_VERSIONS = {
+    "SALES": "1_1",
+    "SUBSCRIPTION": "1_4",
+    "SUBSCRIPTION_EVENT": "1_4",
+    "SUBSCRIBER": "1_4",
+}
+
+
+def _parse_retry_after(value: Any) -> Optional[float]:
+    """Parse a Retry-After header (delta-seconds or HTTP-date) into seconds."""
+    if isinstance(value, bytes):
+        value = value.decode("latin-1")
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return max(0.0, float(value))
+    if not isinstance(value, str) or not value.strip():
+        return None
+    value = value.strip()
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        pass
+    try:
+        when = parsedate_to_datetime(value)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if when is None:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
 
 
 class AppStoreConnectAPI:
@@ -41,6 +96,13 @@ class AppStoreConnectAPI:
         private_key_path: Path to your .p8 private key file
         vendor_number: Your vendor number for sales reports
         app_ids: Optional list of app IDs to filter reports
+        max_retries: How many times a GET is retried after a connection error,
+            a timeout, or an HTTP 429/500/502/503/504. ``0`` disables retries.
+        backoff_factor: Base of the exponential backoff, in seconds. Retry ``n``
+            waits about ``backoff_factor * 2 ** (n - 1)`` seconds, with jitter.
+        timeout: Per-request timeout in seconds (connect and read).
+        max_retry_wait: Longest single wait, in seconds. A ``Retry-After`` longer
+            than this is not waited out: the error is raised at once.
     """
 
     BASE_URL = "https://api.appstoreconnect.apple.com/v1"
@@ -53,6 +115,10 @@ class AppStoreConnectAPI:
         private_key_path: Union[str, Path],
         vendor_number: str,
         app_ids: Optional[List[str]] = None,
+        max_retries: int = 3,
+        backoff_factor: float = 1.0,
+        timeout: float = 30.0,
+        max_retry_wait: float = 60.0,
     ):
         """Initialize the App Store Connect API client."""
         self.key_id = key_id
@@ -62,6 +128,19 @@ class AppStoreConnectAPI:
         self.app_ids = app_ids or []
         self._token: Optional[str] = None
         self._token_expiry: Optional[int] = None
+
+        if max_retries < 0:
+            raise ValidationError("max_retries must be 0 or more")
+        if backoff_factor < 0:
+            raise ValidationError("backoff_factor must be 0 or more")
+        if timeout <= 0:
+            raise ValidationError("timeout must be greater than 0")
+        if max_retry_wait < 0:
+            raise ValidationError("max_retry_wait must be 0 or more")
+        self.max_retries = max_retries
+        self.backoff_factor = backoff_factor
+        self.timeout = timeout
+        self.max_retry_wait = max_retry_wait
 
         # Validate required parameters
         if not all([key_id, issuer_id, private_key_path, vendor_number]):
@@ -130,9 +209,17 @@ class AppStoreConnectAPI:
         params: Optional[Dict] = None,
         data: Optional[Dict] = None,
     ) -> requests.Response:
-        """Make a rate-limited request to the API."""
-        logger = logging.getLogger(__name__)
+        """
+        Make a request to the API, retrying transient failures.
 
+        A GET is retried up to ``self.max_retries`` times after a connection
+        error (including a connection reset), a timeout, a body cut off
+        mid-read, or an HTTP 429/500/502/503/504. Waits back off exponentially
+        with jitter; on 429 and 503 a ``Retry-After`` header sets the wait.
+        Other methods, and every other 4xx (401, 403, 404, ...), are never
+        retried. Once the retries run out, the same exceptions are raised as
+        without retries.
+        """
         logger.info("_make_request: Starting request (rate limit check)")
 
         # Handle both direct URL and endpoint patterns for
@@ -142,28 +229,54 @@ class AppStoreConnectAPI:
         elif url is None:
             raise ValidationError("Either url or endpoint must be provided")
 
-        headers = self._get_headers()
-
         logger.info(f"_make_request: {method} {url}")
         if params:
             logger.info(f"_make_request: params={params}")
 
-        try:
-            response = requests.request(
-                method=method,
-                url=url,
-                headers=headers,
-                params=params,
-                json=data,
-                timeout=30,
-            )
-            logger.info(f"_make_request: Response received - " f"status={response.status_code}")
-        except requests.exceptions.Timeout as e:
-            logger.error(f"_make_request: Request timed out after 30s: {e}")
-            raise AppStoreConnectError(f"Request failed: {e}")
-        except requests.exceptions.RequestException as e:
-            logger.error(f"_make_request: Request failed: {e}")
-            raise AppStoreConnectError(f"Request failed: {e}")
+        retries_allowed = self.max_retries if method.upper() == "GET" else 0
+        attempt = 0
+        while True:
+            attempt += 1
+            headers = self._get_headers()
+            try:
+                response = requests.request(
+                    method=method,
+                    url=url,
+                    headers=headers,
+                    params=params,
+                    json=data,
+                    timeout=self.timeout,
+                )
+                logger.info(f"_make_request: Response received - status={response.status_code}")
+            except RETRYABLE_EXCEPTIONS as e:
+                if attempt <= retries_allowed:
+                    wait = self._backoff_delay(attempt)
+                    self._log_retry(method, url, attempt, retries_allowed, type(e).__name__, wait)
+                    _sleep(wait)
+                    continue
+                logger.error(
+                    f"_make_request: Request failed after {attempt} attempt(s): "
+                    f"{type(e).__name__}: {e}"
+                )
+                raise AppStoreConnectError(f"Request failed: {e}") from e
+            except requests.exceptions.RequestException as e:
+                logger.error(f"_make_request: Request failed: {e}")
+                raise AppStoreConnectError(f"Request failed: {e}") from e
+
+            if response.status_code in RETRYABLE_STATUS_CODES and attempt <= retries_allowed:
+                wait_or_none = self._status_retry_delay(response, attempt)
+                if wait_or_none is not None:
+                    self._log_retry(
+                        method,
+                        url,
+                        attempt,
+                        retries_allowed,
+                        f"HTTP {response.status_code}",
+                        wait_or_none,
+                    )
+                    _sleep(wait_or_none)
+                    continue
+            break
 
         # Handle different HTTP status codes
         if response.status_code == 401:
@@ -185,6 +298,42 @@ class AppStoreConnectAPI:
 
         return response
 
+    def _backoff_delay(self, attempt: int) -> float:
+        """Exponential backoff with jitter for retry number ``attempt`` (1-based)."""
+        base = self.backoff_factor * (2 ** (attempt - 1))
+        return float(min(self.max_retry_wait, base + random.uniform(0, base / 2)))
+
+    def _status_retry_delay(self, response: requests.Response, attempt: int) -> Optional[float]:
+        """
+        Seconds to wait before retrying a retryable HTTP status, or None to not retry.
+
+        On 429 and 503 a parseable ``Retry-After`` header sets the wait. If it
+        asks for longer than ``max_retry_wait``, the request is not retried.
+        """
+        if response.status_code in RETRY_AFTER_STATUS_CODES:
+            headers = getattr(response, "headers", None)
+            raw = headers.get("Retry-After") if headers is not None else None
+            retry_after = _parse_retry_after(raw)
+            if retry_after is not None:
+                if retry_after > self.max_retry_wait:
+                    logger.warning(
+                        f"_make_request: HTTP {response.status_code} asks to retry after "
+                        f"{retry_after:.0f}s, longer than max_retry_wait="
+                        f"{self.max_retry_wait:.0f}s; not retrying"
+                    )
+                    return None
+                return retry_after
+        return self._backoff_delay(attempt)
+
+    @staticmethod
+    def _log_retry(
+        method: str, url: str, attempt: int, retries_allowed: int, error: str, wait: float
+    ) -> None:
+        logger.warning(
+            f"_make_request: {method} {url} failed with {error}; "
+            f"retry {attempt} of {retries_allowed} in {wait:.1f}s"
+        )
+
     @sleep_and_retry
     @limits(calls=3500, period=3600)  # Apple's rate limit
     def _make_request(self, *args: Any, **kwargs: Any) -> requests.Response:
@@ -193,41 +342,9 @@ class AppStoreConnectAPI:
 
     # ===== SALES REPORTING METHODS =====
 
-    def get_sales_report(
-        self,
-        report_date: Union[datetime, date],
-        report_type: str = "SALES",
-        report_subtype: str = "SUMMARY",
-        frequency: str = "DAILY",
-    ) -> pd.DataFrame:
-        """
-        Fetch sales report for a specific date.
-
-        Args:
-            report_date: Date for the report
-            report_type: SALES, SUBSCRIPTION, SUBSCRIPTION_EVENT, or SUBSCRIBER
-            report_subtype: SUMMARY or DETAILED
-            frequency: DAILY, WEEKLY, MONTHLY, or YEARLY
-
-        Returns:
-            DataFrame containing the report data
-
-        Note:
-            Apple expects dates in YYYY-MM-DD format in UTC.
-            Reports are generated based on Pacific Time but accessed via UTC dates.
-        """
-        # Different report types have different version numbers
-        version_map = {
-            "SALES": "1_1",
-            "SUBSCRIPTION": "1_4",
-            "SUBSCRIPTION_EVENT": "1_4",
-            "SUBSCRIBER": "1_4",
-        }
-
-        # Format date based on frequency
-        if hasattr(report_date, "date"):
-            report_date = report_date.date()
-
+    @staticmethod
+    def _format_report_date(report_date: date, frequency: str) -> str:
+        """Format a report date the way Apple expects for the given frequency."""
         if frequency == "DAILY":
             date_str = report_date.strftime("%Y-%m-%d")
         elif frequency == "WEEKLY":
@@ -241,17 +358,113 @@ class AppStoreConnectAPI:
             date_str = report_date.strftime("%Y")
         else:
             date_str = report_date.strftime("%Y-%m-%d")
+        return date_str
 
+    def _request_sales_report(
+        self,
+        report_date: Union[datetime, date],
+        report_type: str,
+        report_subtype: str,
+        frequency: str,
+        version: Optional[str],
+    ) -> requests.Response:
+        """Request a salesReports file and return the raw response."""
+        report_day = report_date.date() if hasattr(report_date, "date") else report_date
         params = {
             "filter[frequency]": frequency,
-            "filter[reportDate]": date_str,
+            "filter[reportDate]": self._format_report_date(report_day, frequency),
             "filter[reportSubType]": report_subtype,
             "filter[reportType]": report_type,
             "filter[vendorNumber]": self.vendor_number,
-            "filter[version]": version_map.get(report_type, "1_1"),
+            "filter[version]": version or REPORT_VERSIONS.get(report_type, "1_1"),
         }
+        return self._make_request(url=self.REPORT_URL, params=params)  # type: ignore[no-any-return]
 
-        response = self._make_request(url=self.REPORT_URL, params=params)
+    def get_report_bytes(
+        self,
+        report_date: Union[datetime, date],
+        report_type: str = "SALES",
+        report_subtype: str = "SUMMARY",
+        frequency: str = "DAILY",
+        version: Optional[str] = None,
+    ) -> bytes:
+        """
+        Fetch a sales report as raw, decompressed bytes.
+
+        Use this when you want to parse the report yourself: nothing is
+        filtered, no column types are guessed, and every failure raises.
+
+        Args:
+            report_date: Date for the report
+            report_type: SALES, SUBSCRIPTION, SUBSCRIPTION_EVENT, or SUBSCRIBER
+            report_subtype: SUMMARY or DETAILED
+            frequency: DAILY, WEEKLY, MONTHLY, or YEARLY
+            version: Report version (e.g. "1_1" for SALES, "1_4" for
+                SUBSCRIPTION / SUBSCRIPTION_EVENT). Defaults to the version
+                for ``report_type``.
+
+        Returns:
+            The gunzipped report: tab-separated text with a header row.
+
+        Raises:
+            NotFoundError: The report does not exist (e.g. not generated yet).
+            AuthenticationError, PermissionError, RateLimitError: As for any request.
+            AppStoreConnectError: Any other non-200 response, a transport
+                failure after retries, or a body that is not valid gzip.
+        """
+        response = self._request_sales_report(
+            report_date, report_type, report_subtype, frequency, version
+        )
+        if response.status_code != 200:
+            raise AppStoreConnectError(
+                f"Unexpected status {response.status_code} for {report_type} report"
+            )
+        try:
+            return gzip.decompress(response.content)
+        except (OSError, EOFError, zlib.error) as e:
+            raise AppStoreConnectError(f"Failed to decompress report data: {e}") from e
+
+    def get_sales_report(
+        self,
+        report_date: Union[datetime, date],
+        report_type: str = "SALES",
+        report_subtype: str = "SUMMARY",
+        frequency: str = "DAILY",
+        *,
+        dtype: Any = None,
+        apply_app_filter: bool = True,
+        version: Optional[str] = None,
+    ) -> pd.DataFrame:
+        """
+        Fetch sales report for a specific date.
+
+        Args:
+            report_date: Date for the report
+            report_type: SALES, SUBSCRIPTION, SUBSCRIPTION_EVENT, or SUBSCRIBER
+            report_subtype: SUMMARY or DETAILED
+            frequency: DAILY, WEEKLY, MONTHLY, or YEARLY
+            dtype: Passed to ``pandas.read_csv``. ``dtype=str`` keeps every
+                column as text, so money like ``"0.70"`` and dates are not
+                turned into floats. Default: pandas infers the types.
+            apply_app_filter: When True (default) and the client was built with
+                ``app_ids``, keep only rows for those apps. Pass False for every row.
+            version: Report version; defaults to the version for ``report_type``.
+
+        Returns:
+            DataFrame containing the report data. A non-200 response that is not
+            an error status returns an empty DataFrame; use ``get_report_bytes``
+            if you want that to raise.
+
+        Note:
+            Apple expects dates in YYYY-MM-DD format in UTC.
+            Reports are generated based on Pacific Time but accessed via UTC dates.
+        """
+        if hasattr(report_date, "date"):
+            report_date = report_date.date()
+
+        response = self._request_sales_report(
+            report_date, report_type, report_subtype, frequency, version
+        )
 
         if response.status_code != 200:
             return pd.DataFrame()
@@ -259,7 +472,9 @@ class AppStoreConnectAPI:
         # Apple returns gzipped TSV data
         try:
             with gzip.GzipFile(fileobj=io.BytesIO(response.content)) as gz:
-                df = pd.read_csv(gz, sep="\t", engine="python")  # type: ignore[call-overload]
+                df = pd.read_csv(  # type: ignore[call-overload]
+                    gz, sep="\t", engine="python", dtype=dtype
+                )
         except Exception as e:
             raise AppStoreConnectError(f"Failed to parse report data: {e}")
 
@@ -268,7 +483,7 @@ class AppStoreConnectAPI:
             df["report_date"] = report_date
 
         # Filter by app IDs if specified
-        if self.app_ids and not df.empty:
+        if apply_app_filter and self.app_ids and not df.empty:
             if report_type == "SALES":
                 if "Apple Identifier" in df.columns:
                     df = df[df["Apple Identifier"].astype(str).isin(self.app_ids)]
