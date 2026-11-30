@@ -13,7 +13,7 @@ import requests
 from datetime import datetime, timedelta, timezone, date
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Union, Any
+from typing import Dict, List, Optional, Tuple, Union, Any
 import gzip
 import io
 import zlib
@@ -101,6 +101,38 @@ def _sortable_timestamp(value: Optional[str]) -> float:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed.timestamp()
+
+
+# appStoreState values of a version that has been on the App Store.
+RELEASED_APP_STORE_STATES = frozenset(
+    {
+        "READY_FOR_SALE",
+        "REPLACED_WITH_NEW_VERSION",
+        "REMOVED_FROM_SALE",
+        "DEVELOPER_REMOVED_FROM_SALE",
+    }
+)
+
+
+def _version_release_date(
+    attributes: Dict[str, Any], phased_release: Dict[str, Any]
+) -> Tuple[Optional[str], Optional[str]]:
+    """
+    ``(release_date, source)`` for an App Store version, or ``(None, None)``.
+
+    The phased release start is when the version went out. Without one, a released
+    SCHEDULED version's ``earliestReleaseDate`` is the best available (the release
+    can be later if approval came after it).
+    """
+    if phased_release.get("startDate"):
+        return phased_release["startDate"], "phased_release"
+    if (
+        attributes.get("releaseType") == "SCHEDULED"
+        and attributes.get("earliestReleaseDate")
+        and attributes.get("appStoreState") in RELEASED_APP_STORE_STATES
+    ):
+        return attributes["earliestReleaseDate"], "scheduled"
+    return None, None
 
 
 class AppStoreConnectAPI:
@@ -893,11 +925,24 @@ class AppStoreConnectAPI:
 
     def get_app_store_version_builds(self, app_id: str) -> List[Dict[str, Any]]:
         """
-        Each App Store version of an app and the build attached to it, newest first.
+        Each App Store version of an app, its build and its release date, newest first.
 
-        Reads ``GET /apps/{app_id}/appStoreVersions?include=build``, all pages. This
-        is the build that shipped (or will ship) under each version string, e.g.
-        ``1.3.3`` -> build ``10``.
+        Reads ``GET /apps/{app_id}/appStoreVersions?include=build,
+        appStoreVersionPhasedRelease``, all pages. The build is the one that shipped
+        (or will ship) under each version string, e.g. ``1.3.3`` -> build ``10``.
+
+        Release date: Apple's API has no "released on" field for a version, so
+        ``release_date`` is taken from the first of these that exists, and
+        ``release_date_source`` says which:
+
+        - ``"phased_release"``: the phased release's ``startDate``, when the version
+          went out. This matches the App Store's own release date.
+        - ``"scheduled"``: for a released version with ``releaseType`` SCHEDULED, its
+          ``earliestReleaseDate``. If review finished after that time, the version
+          went out on approval, so the real date can be later.
+
+        Otherwise both are ``None``. A version released on approval or by hand with
+        no phased release has no date this endpoint can give.
 
         Args:
             app_id: The app's Apple ID.
@@ -914,6 +959,12 @@ class AppStoreConnectAPI:
                     "build_id": "...",            # None while no build is attached
                     "build_number": "10",
                     "build_uploaded_date": "2026-11-10T14:02:11-08:00",
+                    "release_type": "SCHEDULED",  # MANUAL, AFTER_APPROVAL, SCHEDULED
+                    "earliest_release_date": "2026-11-19T16:00:00-08:00",
+                    "phased_release_state": "COMPLETE",  # None without one
+                    "phased_release_start_date": "2026-11-20T00:01:51Z",
+                    "release_date": "2026-11-20T00:01:51Z",
+                    "release_date_source": "phased_release",
                 }
 
         Raises:
@@ -926,24 +977,32 @@ class AppStoreConnectAPI:
             f"/apps/{app_id}/appStoreVersions",
             params={
                 "limit": 200,
-                "include": "build",
+                "include": "build,appStoreVersionPhasedRelease",
                 "fields[appStoreVersions]": (
-                    "versionString,platform,appStoreState,createdDate,build"
+                    "versionString,platform,appStoreState,createdDate,releaseType,"
+                    "earliestReleaseDate,build,appStoreVersionPhasedRelease"
                 ),
                 "fields[builds]": "version,uploadedDate",
+                "fields[appStoreVersionPhasedReleases]": "phasedReleaseState,startDate",
             },
         )
-        builds_by_id = {
-            item.get("id"): item.get("attributes") or {}
+        included = {
+            (item.get("type"), item.get("id")): item.get("attributes") or {}
             for item in result["included"]
-            if item.get("type") == "builds"
         }
+
+        def related(item: Dict[str, Any], name: str) -> Tuple[Optional[str], Dict[str, Any]]:
+            ref = ((item.get("relationships") or {}).get(name) or {}).get("data")
+            if not ref:
+                return None, {}
+            return ref.get("id"), included.get((ref.get("type"), ref.get("id")), {})
+
         versions = []
         for item in result["data"]:
             attributes = item.get("attributes") or {}
-            build_ref = ((item.get("relationships") or {}).get("build") or {}).get("data")
-            build_id = build_ref.get("id") if build_ref else None
-            build = builds_by_id.get(build_id, {}) if build_id else {}
+            build_id, build = related(item, "build")
+            _, phased = related(item, "appStoreVersionPhasedRelease")
+            release_date, release_date_source = _version_release_date(attributes, phased)
             versions.append(
                 {
                     "version_id": item.get("id"),
@@ -954,6 +1013,12 @@ class AppStoreConnectAPI:
                     "build_id": build_id,
                     "build_number": build.get("version"),
                     "build_uploaded_date": build.get("uploadedDate"),
+                    "release_type": attributes.get("releaseType"),
+                    "earliest_release_date": attributes.get("earliestReleaseDate"),
+                    "phased_release_state": phased.get("phasedReleaseState"),
+                    "phased_release_start_date": phased.get("startDate"),
+                    "release_date": release_date,
+                    "release_date_source": release_date_source,
                 }
             )
         versions.sort(key=lambda v: _sortable_timestamp(v["created_date"]), reverse=True)

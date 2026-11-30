@@ -12,8 +12,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   processing state, expiry), newest upload first, from `GET /apps/{id}/builds` with all
   pages followed. It works with API keys that are refused `GET /builds`.
 - `get_app_store_version_builds(app_id)`: each App Store version with the build attached
-  to it (e.g. `1.3.3` -> build `10`), newest first, from
-  `GET /apps/{id}/appStoreVersions?include=build`.
+  to it (e.g. `1.3.3` -> build `10`) and its release date, newest first, from
+  `GET /apps/{id}/appStoreVersions?include=build,appStoreVersionPhasedRelease`.
+  `release_date` is the phased release start when there is one, else a released
+  SCHEDULED version's `earliestReleaseDate`; `release_date_source` says which, and both
+  are `None` when Apple's API has no date (released on approval or by hand without a
+  phased release). The raw `release_type`, `earliest_release_date`,
+  `phased_release_state` and `phased_release_start_date` are returned too.
 
 ### Fixed
 - `get_app_store_versions()` called `GET /appStoreVersions?filter[app]=...`, which Apple

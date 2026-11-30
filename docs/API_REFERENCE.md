@@ -294,12 +294,23 @@ for b in api.get_builds("6760951765")[:5]:
 get_app_store_version_builds(app_id: str) -> List[Dict[str, Any]]
 ```
 
-Each App Store version and the build attached to it, newest version first, from
-`GET /apps/{app_id}/appStoreVersions?include=build` (all pages).
+Each App Store version, the build attached to it and its release date, newest version
+first, from `GET /apps/{app_id}/appStoreVersions?include=build,appStoreVersionPhasedRelease`
+(all pages).
 
 **Returns:** One dict per version with `version_id`, `version_string`, `platform`,
-`app_store_state`, `created_date`, `build_id`, `build_number`, `build_uploaded_date`.
+`app_store_state`, `created_date`, `build_id`, `build_number`, `build_uploaded_date`,
+`release_type`, `earliest_release_date`, `phased_release_state`,
+`phased_release_start_date`, `release_date` and `release_date_source`.
 The build fields are `None` while no build is attached.
+
+**Release date:** Apple's API has no "released on" field, so `release_date` comes from:
+
+| `release_date_source` | `release_date` is | Accuracy |
+|---|---|---|
+| `"phased_release"` | the phased release's `startDate` | when the version went out; matches the App Store |
+| `"scheduled"` | `earliestReleaseDate` of a released SCHEDULED version with no phased release | the scheduled time; later if approval came after it |
+| `None` | `None` | released on approval or by hand without a phased release: no date available |
 
 ```python
 shipped = {
@@ -308,6 +319,13 @@ shipped = {
     if v["app_store_state"] == "READY_FOR_SALE"
 }
 # {"1.3.4": "1", "1.3.3": "10", ...}
+
+latest = next(
+    v for v in api.get_app_store_version_builds("6760951765")
+    if v["app_store_state"] == "READY_FOR_SALE"
+)
+print(latest["version_string"], latest["build_number"], latest["release_date"])
+# 1.3.4 1 2026-11-20T00:01:51Z
 ```
 
 ##### get_current_metadata()

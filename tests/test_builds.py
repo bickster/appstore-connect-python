@@ -111,7 +111,16 @@ class TestGetBuilds:
         assert req.call_args.kwargs["endpoint"] == f"/apps/{APP_ID}/builds"
 
 
-def version(version_id, string, created, build_id, state="READY_FOR_SALE"):
+def version(
+    version_id,
+    string,
+    created,
+    build_id,
+    state="READY_FOR_SALE",
+    release_type="AFTER_APPROVAL",
+    earliest=None,
+    phased_id=None,
+):
     return {
         "type": "appStoreVersions",
         "id": version_id,
@@ -120,10 +129,27 @@ def version(version_id, string, created, build_id, state="READY_FOR_SALE"):
             "platform": "IOS",
             "appStoreState": state,
             "createdDate": created,
+            "releaseType": release_type,
+            "earliestReleaseDate": earliest,
         },
         "relationships": {
-            "build": {"data": {"type": "builds", "id": build_id} if build_id else None}
+            "build": {"data": {"type": "builds", "id": build_id} if build_id else None},
+            "appStoreVersionPhasedRelease": {
+                "data": (
+                    {"type": "appStoreVersionPhasedReleases", "id": phased_id}
+                    if phased_id
+                    else None
+                )
+            },
         },
+    }
+
+
+def phased(phased_id, start, state="COMPLETE"):
+    return {
+        "type": "appStoreVersionPhasedReleases",
+        "id": phased_id,
+        "attributes": {"phasedReleaseState": state, "startDate": start},
     }
 
 
@@ -133,9 +159,16 @@ class TestGetAppStoreVersionBuilds:
             assert api.get_app_store_version_builds(APP_ID) == []
         kwargs = req.call_args.kwargs
         assert kwargs["endpoint"] == f"/apps/{APP_ID}/appStoreVersions"
-        assert kwargs["params"]["include"] == "build"
-        assert "build" in kwargs["params"]["fields[appStoreVersions]"].split(",")
+        assert kwargs["params"]["include"] == "build,appStoreVersionPhasedRelease"
+        # A relationship is only returned when the sparse fieldset names it.
+        fields = kwargs["params"]["fields[appStoreVersions]"].split(",")
+        assert {"build", "appStoreVersionPhasedRelease", "releaseType"} <= set(fields)
+        assert {"earliestReleaseDate"} <= set(fields)
         assert kwargs["params"]["fields[builds]"] == "version,uploadedDate"
+        assert (
+            kwargs["params"]["fields[appStoreVersionPhasedReleases]"]
+            == "phasedReleaseState,startDate"
+        )
 
     def test_joins_each_version_to_its_build_newest_version_first(self, api):
         body = {
@@ -167,6 +200,12 @@ class TestGetAppStoreVersionBuilds:
             "build_id": "b10",
             "build_number": "10",
             "build_uploaded_date": "2026-11-10T14:02:11-08:00",
+            "release_type": "AFTER_APPROVAL",
+            "earliest_release_date": None,
+            "phased_release_state": None,
+            "phased_release_start_date": None,
+            "release_date": None,
+            "release_date_source": None,
         }
         assert versions[0]["build_id"] is None
 
@@ -208,3 +247,101 @@ class TestSortableTimestamp:
     @pytest.mark.parametrize("value", [None, "", "not a date"])
     def test_missing_or_bad_values_sort_last(self, value):
         assert _sortable_timestamp(value) == float("-inf")
+
+
+class TestReleaseDate:
+    """release_date: phased release start, else a released SCHEDULED version's date."""
+
+    def fetch(self, api, data, included=()):
+        body = {"data": data, "included": list(included)}
+        with patch.object(api, "_make_request", return_value=response(body)):
+            return {v["version_string"]: v for v in api.get_app_store_version_builds(APP_ID)}
+
+    def test_phased_release_start_wins_over_the_scheduled_date(self, api):
+        versions = self.fetch(
+            api,
+            [
+                version(
+                    "v134",
+                    "1.3.4",
+                    "2026-11-16T19:22:08-08:00",
+                    None,
+                    release_type="SCHEDULED",
+                    earliest="2026-11-19T16:00:00-08:00",
+                    phased_id="p1",
+                )
+            ],
+            [phased("p1", "2026-11-20T00:01:51Z")],
+        )
+        v = versions["1.3.4"]
+        assert v["release_date"] == "2026-11-20T00:01:51Z"
+        assert v["release_date_source"] == "phased_release"
+        assert v["release_type"] == "SCHEDULED"
+        assert v["earliest_release_date"] == "2026-11-19T16:00:00-08:00"
+        assert v["phased_release_state"] == "COMPLETE"
+        assert v["phased_release_start_date"] == "2026-11-20T00:01:51Z"
+
+    def test_released_scheduled_version_without_phased_release_uses_its_date(self, api):
+        versions = self.fetch(
+            api,
+            [
+                version(
+                    "v127",
+                    "1.2.7",
+                    "2026-09-03T10:00:00-07:00",
+                    None,
+                    release_type="SCHEDULED",
+                    earliest="2026-09-06T17:00:00-07:00",
+                )
+            ],
+        )
+        assert versions["1.2.7"]["release_date"] == "2026-09-06T17:00:00-07:00"
+        assert versions["1.2.7"]["release_date_source"] == "scheduled"
+
+    def test_unreleased_scheduled_version_has_no_release_date(self, api):
+        versions = self.fetch(
+            api,
+            [
+                version(
+                    "v135",
+                    "1.3.5",
+                    "2026-11-29T08:00:00-08:00",
+                    None,
+                    state="WAITING_FOR_REVIEW",
+                    release_type="SCHEDULED",
+                    earliest="2026-12-05T09:00:00-08:00",
+                )
+            ],
+        )
+        assert versions["1.3.5"]["release_date"] is None
+        assert versions["1.3.5"]["release_date_source"] is None
+        assert versions["1.3.5"]["earliest_release_date"] == "2026-12-05T09:00:00-08:00"
+
+    def test_phased_release_not_started_has_no_release_date(self, api):
+        versions = self.fetch(
+            api,
+            [
+                version(
+                    "v116",
+                    "1.1.6",
+                    "2026-06-08T10:00:00-07:00",
+                    None,
+                    release_type="MANUAL",
+                    phased_id="p2",
+                )
+            ],
+            [phased("p2", None)],
+        )
+        v = versions["1.1.6"]
+        assert v["phased_release_state"] == "COMPLETE"
+        assert v["release_date"] is None
+        assert v["release_date_source"] is None
+
+    def test_phased_release_and_build_with_the_same_id_do_not_collide(self, api):
+        versions = self.fetch(
+            api,
+            [version("v1", "1.0", "2026-01-01T00:00:00Z", "same", phased_id="same")],
+            [build("same", "7", None), phased("same", "2026-01-03T00:00:00Z")],
+        )
+        assert versions["1.0"]["build_number"] == "7"
+        assert versions["1.0"]["release_date"] == "2026-01-03T00:00:00Z"
