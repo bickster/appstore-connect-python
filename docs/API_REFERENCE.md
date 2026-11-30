@@ -263,6 +263,53 @@ create_app_store_version(
 
 Create a new App Store version.
 
+#### Build Methods
+
+##### get_builds()
+
+```python
+get_builds(app_id: str) -> List[Dict[str, Any]]
+```
+
+Every build uploaded for an app, newest upload first, from `GET /apps/{app_id}/builds`
+(all pages). Works with API keys that cannot read `/builds` directly. That endpoint takes
+no `include`, so a build's marketing version (`1.3.3`) is not returned; use
+`get_app_store_version_builds()` for the build behind each App Store version.
+
+**Returns:** One dict per build with `id`, `build_number` (CFBundleVersion),
+`uploaded_date`, `processing_state` (`PROCESSING`, `FAILED`, `INVALID`, `VALID`),
+`expired`, `expiration_date`, `min_os_version`.
+
+**Raises:** `PermissionError`, `NotFoundError`, `AppStoreConnectError`; `ValidationError`
+for a non-numeric app ID.
+
+```python
+for b in api.get_builds("6760951765")[:5]:
+    print(b["build_number"], b["uploaded_date"], b["processing_state"])
+```
+
+##### get_app_store_version_builds()
+
+```python
+get_app_store_version_builds(app_id: str) -> List[Dict[str, Any]]
+```
+
+Each App Store version and the build attached to it, newest version first, from
+`GET /apps/{app_id}/appStoreVersions?include=build` (all pages).
+
+**Returns:** One dict per version with `version_id`, `version_string`, `platform`,
+`app_store_state`, `created_date`, `build_id`, `build_number`, `build_uploaded_date`.
+The build fields are `None` while no build is attached.
+
+```python
+shipped = {
+    v["version_string"]: v["build_number"]
+    for v in api.get_app_store_version_builds("6760951765")
+    if v["app_store_state"] == "READY_FOR_SALE"
+}
+# {"1.3.4": "1", "1.3.3": "10", ...}
+```
+
 ##### get_current_metadata()
 
 ```python

@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- `get_builds(app_id)`: every build uploaded for an app (build number, upload date,
+  processing state, expiry), newest upload first, from `GET /apps/{id}/builds` with all
+  pages followed. It works with API keys that are refused `GET /builds`.
+- `get_app_store_version_builds(app_id)`: each App Store version with the build attached
+  to it (e.g. `1.3.3` -> build `10`), newest first, from
+  `GET /apps/{id}/appStoreVersions?include=build`.
+
+### Fixed
+- `get_app_store_versions()` called `GET /appStoreVersions?filter[app]=...`, which Apple
+  refuses for every key (403 "does not allow 'GET_COLLECTION'"), so it always raised
+  `PermissionError`. It now reads `GET /apps/{id}/appStoreVersions`. This also fixes
+  `get_editable_version()` and the metadata updates that rely on it (description,
+  keywords, promotional text).
+
 ## [1.1.0] - 2026-11-28
 
 ### Added

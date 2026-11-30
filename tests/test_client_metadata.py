@@ -219,7 +219,10 @@ class TestAppStoreVersionMethods:
 
                 # Check request params
                 call_args = api_client._make_request.call_args
-                assert call_args[1]["params"]["filter[app]"] == "123456"
+                # Apple refuses to list /appStoreVersions itself; the app's own
+                # collection is the one that works.
+                assert call_args[1]["endpoint"] == "/apps/123456/appStoreVersions"
+                assert "filter[app]" not in call_args[1]["params"]
                 assert call_args[1]["params"]["include"] == "appStoreVersionLocalizations"
 
     def test_get_app_store_version_localizations(self, api_client, mock_success_response):
