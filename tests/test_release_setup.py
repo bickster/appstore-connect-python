@@ -125,8 +125,13 @@ class TestReleaseType:
         kwargs = req.call_args.kwargs
         assert kwargs["method"] == "PATCH"
         assert kwargs["endpoint"] == "/appStoreVersions/v"
+        # Leaving SCHEDULED must not keep a stale date, so it is cleared explicitly.
         assert kwargs["data"] == {
-            "data": {"type": "appStoreVersions", "id": "v", "attributes": {"releaseType": "MANUAL"}}
+            "data": {
+                "type": "appStoreVersions",
+                "id": "v",
+                "attributes": {"releaseType": "MANUAL", "earliestReleaseDate": None},
+            }
         }
         assert result["release_type"] == "MANUAL"
 
@@ -392,6 +397,13 @@ class TestWaitForBuild:
         with patch.object(api, "find_build", return_value=processing):
             with pytest.raises(BuildWaitTimeout, match="still PROCESSING"):
                 api.wait_for_build(APP_ID, "4.0.4", "2", timeout=60.0, interval=60.0)
+
+    @pytest.mark.parametrize("kwargs", [{"interval": 0}, {"interval": -5}, {"timeout": -1}])
+    def test_wait_refuses_a_bad_interval_or_timeout_before_any_request(self, api, clock, kwargs):
+        with patch.object(api, "find_build") as find:
+            with pytest.raises(ValidationError):
+                api.wait_for_build(APP_ID, "4.0.4", "2", **kwargs)
+        find.assert_not_called()
 
     def test_wait_does_not_swallow_permission_error(self, api, clock):
         from appstore_connect.exceptions import PermissionError as AscPermissionError

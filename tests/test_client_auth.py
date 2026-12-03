@@ -284,7 +284,15 @@ class TestCiCredentials:
         assert api.vendor_number == "123"
         assert jwt.get_unverified_header(api._generate_token())["kid"] == "KEY"
 
-    def test_the_pem_is_not_in_the_clients_repr_or_errors(self, pem):
+    def test_the_pem_text_is_not_kept_on_the_client(self, pem):
         api = AppStoreConnectAPI("KEY", "ISSUER", private_key=pem)
-        assert "PRIVATE KEY" not in repr(api)
-        assert "PRIVATE KEY" not in str(vars(api).get("private_key_path"))
+        body = pem.splitlines()[1]
+        dumped = repr(api) + repr(vars(api))
+        assert "PRIVATE KEY" not in dumped
+        assert body not in dumped
+
+    def test_a_pem_that_is_not_a_key_is_refused_without_echoing_it(self):
+        bad = "-----BEGIN PRIVATE KEY-----\nnot-a-key-secret-text\n-----END PRIVATE KEY-----"
+        with pytest.raises(ValidationError) as caught:
+            AppStoreConnectAPI("KEY", "ISSUER", private_key=bad)
+        assert "not-a-key-secret-text" not in str(caught.value)

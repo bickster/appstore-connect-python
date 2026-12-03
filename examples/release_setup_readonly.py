@@ -41,14 +41,15 @@ def main() -> int:
             print(f"{label}: {type(error).__name__}: {error}")
             return False
 
+    ok = True
     version = None
     try:
         version = api.find_app_store_version(args.app_id, args.version)
         print(f"Version {args.version}: {version}")
     except AppStoreConnectError as error:
         print(f"Version {args.version}: {type(error).__name__}: {error}")
+        ok = False
 
-    ok = True
     if version is not None:
         ok &= show("Phased release", lambda: api.get_phased_release(version["version_id"]))
         ok &= show("Attached build", lambda: api.get_version_build(version["version_id"]))

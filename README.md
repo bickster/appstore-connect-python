@@ -167,7 +167,10 @@ client = AppStoreConnectAPI(
     private_key=os.environ["PRIVATE_KEY_PEM"],  # no key file, no vendor number needed
 )
 version = client.find_app_store_version("1134998522", "4.0.4")
-if version["release_type"] != "MANUAL":
+if version is None:
+    client.create_app_store_version("1134998522", "4.0.4", release_type="MANUAL")
+    version = client.find_app_store_version("1134998522", "4.0.4")
+elif version["release_type"] != "MANUAL":
     client.set_release_type(version["version_id"], "MANUAL")
 build = client.wait_for_build("1134998522", "4.0.4", "2", timeout=2400)
 client.attach_build(version["version_id"], build["id"])

@@ -10,6 +10,9 @@ from __future__ import annotations
 
 import jwt
 import re
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 import time
 import random
 import requests
@@ -114,6 +117,21 @@ RELEASE_TYPES = frozenset({"MANUAL", "AFTER_APPROVAL", "SCHEDULED"})
 
 # States a phased release can be moved to with update_phased_release.
 PHASED_RELEASE_UPDATE_STATES = frozenset({"ACTIVE", "PAUSED", "COMPLETE"})
+
+
+def _parse_ec_private_key(pem: str) -> ec.EllipticCurvePrivateKey:
+    """
+    An App Store Connect .p8 key (PEM text) as a key object.
+
+    Raises ValidationError without repeating any of the text, since it is a secret.
+    """
+    try:
+        key = serialization.load_pem_private_key(pem.encode(), password=None)
+    except (ValueError, TypeError, UnsupportedAlgorithm):
+        raise ValidationError("private_key is not a PEM private key") from None
+    if not isinstance(key, ec.EllipticCurvePrivateKey):
+        raise ValidationError("private_key must be an EC (ES256) App Store Connect key")
+    return key
 
 
 def _related_id(item: Dict[str, Any], name: str) -> Optional[str]:
@@ -260,7 +278,11 @@ class AppStoreConnectAPI:
         self.key_id = key_id
         self.issuer_id = issuer_id
         self.private_key_path: Optional[Path] = Path(private_key_path) if private_key_path else None
-        self._private_key = private_key
+        # A PEM given as text is parsed once into a key object, so the text itself is
+        # never kept on the client (vars(client) or a debugger would show it).
+        self._signing_key: Optional[ec.EllipticCurvePrivateKey] = None
+        if private_key and not private_key_path:
+            self._signing_key = _parse_ec_private_key(private_key)
         self.vendor_number = vendor_number
         self.app_ids = app_ids or []
         self._token: Optional[str] = None
@@ -301,10 +323,10 @@ class AppStoreConnectAPI:
             )
         return self.vendor_number
 
-    def _load_private_key(self) -> str:
-        """The private key's PEM text, from ``private_key`` or the key file."""
-        if self._private_key:
-            return self._private_key
+    def _load_private_key(self) -> Union[str, ec.EllipticCurvePrivateKey]:
+        """The signing key: the parsed ``private_key``, or the key file's PEM text."""
+        if self._signing_key is not None:
+            return self._signing_key
         assert self.private_key_path is not None  # checked in __init__
         try:
             with open(self.private_key_path, "r") as f:
@@ -1025,6 +1047,9 @@ class AppStoreConnectAPI:
             attributes["earliestReleaseDate"] = earliest_release_date
         elif earliest_release_date is not None:
             raise ValidationError("earliest_release_date is only for SCHEDULED")
+        else:
+            # Clear any date left from an earlier SCHEDULED setting.
+            attributes["earliestReleaseDate"] = None
         response = self._make_request(
             method="PATCH",
             endpoint=f"/appStoreVersions/{version_id}",
@@ -1039,7 +1064,9 @@ class AppStoreConnectAPI:
         A version's phased release, or None when it has none.
 
         Reads ``GET /appStoreVersions/{version_id}/appStoreVersionPhasedRelease``.
-        Apple answers ``data: null`` (or 404) when there is none.
+        Apple answers ``data: null`` (or 404) when there is none. A 404 can also mean
+        the version id doesn't exist, so check the id first (for example with
+        ``get_app_store_version``) when it comes from outside.
 
         Returns:
             ``{"id", "state", "start_date", "current_day_number",
@@ -1450,7 +1477,13 @@ class AppStoreConnectAPI:
             BuildProcessingError: The build is FAILED or INVALID, or has expired.
             BuildWaitTimeout: Not VALID after ``timeout`` seconds; the message says
                 whether it was never listed or still processing.
+            ValidationError: ``interval`` is not positive or ``timeout`` is negative
+                (no request is sent).
         """
+        if interval <= 0:
+            raise ValidationError("interval must be greater than 0 seconds")
+        if timeout < 0:
+            raise ValidationError("timeout must be 0 or more seconds")
         start = _monotonic()
         last_state: Optional[str] = None
         while True:
