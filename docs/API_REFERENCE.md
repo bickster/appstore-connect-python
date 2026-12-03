@@ -14,21 +14,26 @@ The main client class for interacting with the Apple App Store Connect API.
 AppStoreConnectAPI(
     key_id: str,
     issuer_id: str,
-    private_key_path: Union[str, Path],
-    vendor_number: str,
+    private_key_path: Optional[Union[str, Path]] = None,
+    vendor_number: Optional[str] = None,
     app_ids: Optional[List[str]] = None,
     max_retries: int = 3,
     backoff_factor: float = 1.0,
     timeout: float = 30.0,
     max_retry_wait: float = 60.0,
+    *,
+    private_key: Optional[str] = None,
 )
 ```
 
 **Parameters:**
 - `key_id`: Your App Store Connect API key ID
 - `issuer_id`: Your App Store Connect API issuer ID
-- `private_key_path`: Path to your .p8 private key file
-- `vendor_number`: Your vendor number for sales reports
+- `private_key_path`: Path to your .p8 private key file. Give this or `private_key`.
+- `vendor_number`: Your vendor number. Needed only by the sales, financial and
+  subscription reports, which raise `ValidationError` without it (since 1.2.0).
+- `private_key` (keyword only, 1.2.0): the .p8 key's PEM text instead of a file, so a CI
+  job can pass a key held in a secret without writing it to disk.
 - `app_ids`: Optional list of app IDs to filter reports
 - `max_retries`: Retries for a GET after a connection error (including a connection
   reset), a timeout, a body cut off mid-read, or HTTP 429/500/502/503/504. `0` disables
@@ -45,8 +50,9 @@ without retries (`AppStoreConnectError("Request failed: ...")`, `RateLimitError`
 `AppStoreConnectError("API Error 5xx: ...")`).
 
 **Raises:**
-- `ValidationError`: If required parameters are missing, the private key file doesn't
-  exist, or a retry argument is out of range
+- `ValidationError`: If `key_id` or `issuer_id` is missing, neither or both of
+  `private_key_path` and `private_key` are given, the private key file doesn't exist, or a
+  retry argument is out of range
 
 #### Sales Reporting Methods
 
@@ -338,6 +344,103 @@ Get comprehensive metadata for an app including both app-level and version-level
 
 **Returns:** Dictionary with keys: 'app_info', 'app_localizations', 'version_info', 'version_localizations'
 
+#### Release Setup Methods (1.2.0)
+
+What a release step needs after a build is uploaded. Every write is a single request that
+is never retried: after an ambiguous failure (a timeout, a 5xx), read the item again
+before writing again. There is no method that submits for review or releases a version.
+
+##### find_app_store_version() / get_app_store_version()
+
+```python
+find_app_store_version(app_id: str, version_string: str, platform: str = "IOS") -> Optional[Dict]
+get_app_store_version(version_id: str) -> Dict
+```
+
+`GET /apps/{app_id}/appStoreVersions` filtered by `versionString` and `platform` (both
+matched exactly again on the client), or `GET /appStoreVersions/{id}`. Returns
+`version_id`, `version_string`, `platform`, `state` (Apple's `appVersionState`, or
+`appStoreState` when only that is sent), `app_store_state`, `release_type`,
+`earliest_release_date` and `build_id` (the attached build, or `None`).
+
+##### set_release_type()
+
+```python
+set_release_type(version_id: str, release_type: str, earliest_release_date: Optional[str] = None) -> Dict
+```
+
+`PATCH /appStoreVersions/{id}`. `release_type` is `MANUAL`, `AFTER_APPROVAL` or
+`SCHEDULED`; `earliest_release_date` is required for `SCHEDULED` and refused otherwise.
+`create_app_store_version(..., release_type="MANUAL")` sets it at creation instead.
+
+##### Phased release
+
+```python
+get_phased_release(version_id: str) -> Optional[Dict]
+create_phased_release(version_id: str) -> Dict           # always INACTIVE
+update_phased_release(phased_release_id: str, state: str) -> Dict   # ACTIVE, PAUSED, COMPLETE
+delete_phased_release(phased_release_id: str) -> None    # only before the rollout starts
+```
+
+Each returns `id`, `state`, `start_date`, `current_day_number` and
+`total_pause_duration`. `get_phased_release` returns `None` when the version has none.
+
+##### find_build() / wait_for_build()
+
+```python
+find_build(app_id: str, version_string: str, build_number: str, platform: str = "IOS") -> Optional[Dict]
+wait_for_build(app_id, version_string, build_number, *, timeout=2700.0, interval=60.0,
+               platform="IOS", on_poll=None) -> Dict
+```
+
+`find_build` reads `GET /builds` filtered by app, marketing version, build number and
+platform. It needs a key allowed to read `/builds`; a key that isn't gets
+`PermissionError` with Apple's detail, never `None`. It returns `get_builds()`' fields plus
+`version_string` and `uses_non_exempt_encryption`. A new upload takes a few minutes to be
+listed.
+
+`wait_for_build` polls until the build is `VALID` and returns it. Not listed yet or
+`PROCESSING`: it waits `interval` seconds and polls again. `FAILED`, `INVALID` or expired:
+`BuildProcessingError` at once. Past `timeout`: `BuildWaitTimeout`, saying "never listed"
+or "still PROCESSING". `on_poll(build_or_none, elapsed_seconds)` is called after each poll.
+
+##### get_version_build() / attach_build()
+
+```python
+get_version_build(version_id: str) -> Optional[Dict]   # id, build_number, processing_state, uploaded_date
+attach_build(version_id: str, build_id: str) -> None
+```
+
+`GET /appStoreVersions/{id}/build`, and `PATCH /appStoreVersions/{id}/relationships/build`.
+
+##### TestFlight beta groups
+
+```python
+get_beta_groups(app_id: str) -> List[Dict]   # id, name, is_internal, has_access_to_all_builds
+get_beta_group_build_ids(group_id: str) -> Set[str]
+add_build_to_beta_group(group_id: str, build_id: str) -> None
+```
+
+`GET /apps/{app_id}/betaGroups`, `GET /betaGroups/{id}/relationships/builds`, and
+`POST /betaGroups/{id}/relationships/builds`. A group with access to all builds gets each
+build without being asked.
+
+```python
+version = api.find_app_store_version("1134998522", "4.0.4")
+if version is None:
+    api.create_app_store_version("1134998522", "4.0.4", release_type="MANUAL")
+    version = api.find_app_store_version("1134998522", "4.0.4")
+elif version["release_type"] != "MANUAL":
+    api.set_release_type(version["version_id"], "MANUAL")
+
+build = api.wait_for_build("1134998522", "4.0.4", "2", timeout=2400)
+internal = [g for g in api.get_beta_groups("1134998522") if g["is_internal"]]
+if len(internal) == 1 and build["id"] not in api.get_beta_group_build_ids(internal[0]["id"]):
+    api.add_build_to_beta_group(internal[0]["id"], build["id"])
+if api.get_version_build(version["version_id"]) is None:
+    api.attach_build(version["version_id"], build["id"])
+```
+
 ---
 
 ### ReportProcessor
@@ -586,7 +689,19 @@ from appstore_connect.utils import (
 ## Exception Classes
 
 ### AppStoreConnectError
-Base exception class for all App Store Connect API errors.
+Base exception class for all App Store Connect API errors. For an HTTP error,
+`status_code` is the response status and `errors` is Apple's `errors` list; the message
+ends with Apple's `detail` when it sent one (1.2.0).
+
+### ConflictError
+Raised on 409: the request conflicts with the resource's current state (for example, a
+version string that already exists, or a version that can't be edited now).
+
+### BuildProcessingError
+Raised by `wait_for_build` when the build is FAILED or INVALID, or has expired.
+
+### BuildWaitTimeout
+Raised by `wait_for_build` when the build isn't VALID before the timeout.
 
 ### AuthenticationError
 Raised when authentication fails (401 status code).
