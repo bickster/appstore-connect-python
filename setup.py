@@ -36,6 +36,7 @@ setup(
     ],
     python_requires=">=3.7",
     install_requires=requirements,
+    extras_require={"reports": ["pandas>=2.0.0"]},
     keywords="apple, app store connect, api, sales, metadata, ios, apps",
     project_urls={
         "Bug Reports": "https://github.com/bickster/appstore-connect-python/issues",

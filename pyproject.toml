@@ -42,6 +42,11 @@ Repository = "https://github.com/bickster/appstore-connect-python"
 "Bug Tracker" = "https://github.com/bickster/appstore-connect-python/issues"
 
 [project.optional-dependencies]
+# pandas is imported only by the reports (1.2.0). It stays in the default
+# dependencies through 1.x; this extra names it for installs that leave it out.
+reports = [
+    "pandas>=2.0.0",
+]
 dev = [
     "pytest>=7.4.0",
     "pytest-cov>=4.1.0",

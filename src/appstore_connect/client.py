@@ -6,6 +6,8 @@ Apple App Store Connect API, supporting both sales reporting and
 metadata management operations.
 """
 
+from __future__ import annotations
+
 import jwt
 import re
 import time
@@ -18,7 +20,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 import gzip
 import io
 import zlib
-import pandas as pd
+from typing import TYPE_CHECKING
 from ratelimit import limits, sleep_and_retry
 import logging
 
@@ -34,6 +36,10 @@ from .exceptions import (
     BuildWaitTimeout,
 )
 from .utils import validate_app_id
+from ._optional import require_pandas
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 logger = logging.getLogger(__name__)
 
@@ -633,6 +639,9 @@ class AppStoreConnectAPI:
             Apple expects dates in YYYY-MM-DD format in UTC.
             Reports are generated based on Pacific Time but accessed via UTC dates.
         """
+        require_pandas()
+        import pandas as pd
+
         if hasattr(report_date, "date"):
             report_date = report_date.date()
 
@@ -679,6 +688,9 @@ class AppStoreConnectAPI:
         Returns:
             DataFrame containing financial data
         """
+        require_pandas()
+        import pandas as pd
+
         params = {
             "filter[regionCode]": region,
             "filter[reportDate]": f"{year}-{month:02d}",

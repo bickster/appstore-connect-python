@@ -32,6 +32,11 @@ For development:
 pip install appstore-connect-client[dev]
 ```
 
+Only the sales, financial and subscription reports need pandas. It is still installed
+by default; a job that only manages versions, builds and TestFlight can leave it out
+(for example `pip install --no-deps` with its other dependencies listed), and a report
+then raises `ImportError` naming `apple-appstore-connect-client[reports]`.
+
 ## Quick Start
 
 ```python

@@ -5,11 +5,18 @@ This module provides helper functions for common operations like
 date handling, data validation, and report processing.
 """
 
+from __future__ import annotations
+
 import re
 from datetime import datetime, date, timedelta
 from typing import Union, List, Dict, Any, Optional
-import pandas as pd
+from typing import TYPE_CHECKING
 from .exceptions import ValidationError
+
+from ._optional import require_pandas
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 
 def validate_app_id(app_id: str) -> str:
@@ -310,6 +317,9 @@ def combine_dataframes(dfs: List[pd.DataFrame], sort_by: Optional[str] = None) -
     Returns:
         Combined DataFrame
     """
+    require_pandas()
+    import pandas as pd
+
     if not dfs:
         return pd.DataFrame()
 
@@ -339,6 +349,9 @@ def calculate_summary_metrics(df: pd.DataFrame) -> Dict[str, Any]:
     Returns:
         Dictionary of summary metrics
     """
+    require_pandas()
+    import pandas as pd
+
     if df.empty:
         return {
             "total_units": 0,
