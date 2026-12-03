@@ -100,6 +100,47 @@ EDITABLE_APP_STORE_STATES = frozenset(
 )
 
 
+# releaseType values of an App Store version.
+RELEASE_TYPES = frozenset({"MANUAL", "AFTER_APPROVAL", "SCHEDULED"})
+
+# States a phased release can be moved to with update_phased_release.
+PHASED_RELEASE_UPDATE_STATES = frozenset({"ACTIVE", "PAUSED", "COMPLETE"})
+
+
+def _related_id(item: Dict[str, Any], name: str) -> Optional[str]:
+    """The id of a to-one relationship, or None when it is empty or absent."""
+    ref = ((item.get("relationships") or {}).get(name) or {}).get("data")
+    return ref.get("id") if isinstance(ref, dict) else None
+
+
+def _version_dict(item: Dict[str, Any]) -> Dict[str, Any]:
+    """An appStoreVersions resource as the snake_case dict the version methods return."""
+    attributes = item.get("attributes") or {}
+    return {
+        "version_id": item.get("id"),
+        "version_string": attributes.get("versionString"),
+        "platform": attributes.get("platform"),
+        # appVersionState replaces the deprecated appStoreState; older answers lack it.
+        "state": attributes.get("appVersionState") or attributes.get("appStoreState"),
+        "app_store_state": attributes.get("appStoreState"),
+        "release_type": attributes.get("releaseType"),
+        "earliest_release_date": attributes.get("earliestReleaseDate"),
+        "build_id": _related_id(item, "build"),
+    }
+
+
+def _phased_release_dict(item: Dict[str, Any]) -> Dict[str, Any]:
+    """An appStoreVersionPhasedReleases resource as a snake_case dict."""
+    attributes = item.get("attributes") or {}
+    return {
+        "id": item.get("id"),
+        "state": attributes.get("phasedReleaseState"),
+        "start_date": attributes.get("startDate"),
+        "current_day_number": attributes.get("currentDayNumber"),
+        "total_pause_duration": attributes.get("totalPauseDuration"),
+    }
+
+
 def _sortable_timestamp(value: Optional[str]) -> float:
     """
     Seconds since the epoch for an App Store Connect timestamp, for sorting.
@@ -855,16 +896,30 @@ class AppStoreConnectAPI:
     # App Store Version Methods
 
     def create_app_store_version(
-        self, app_id: str, version_string: str, platform: str = "IOS"
+        self,
+        app_id: str,
+        version_string: str,
+        platform: str = "IOS",
+        *,
+        release_type: Optional[str] = None,
     ) -> Optional[Dict]:
-        """Create a new App Store version."""
+        """
+        Create a new App Store version.
+
+        ``release_type`` (``MANUAL``, ``AFTER_APPROVAL`` or ``SCHEDULED``) is set in the
+        same request when given. Returns Apple's response body on 201, else ``None``.
+        """
+        attributes: Dict[str, Any] = {"platform": platform, "versionString": version_string}
+        if release_type is not None:
+            if release_type not in RELEASE_TYPES:
+                raise ValidationError(
+                    f"release_type must be one of {sorted(RELEASE_TYPES)}, got {release_type!r}"
+                )
+            attributes["releaseType"] = release_type
         data = {
             "data": {
                 "type": "appStoreVersions",
-                "attributes": {
-                    "platform": platform,
-                    "versionString": version_string,
-                },
+                "attributes": attributes,
                 "relationships": {"app": {"data": {"type": "apps", "id": app_id}}},
             }
         }
@@ -872,6 +927,174 @@ class AppStoreConnectAPI:
         if response.status_code == 201:
             return response.json()  # type: ignore[no-any-return]
         return None
+
+    def find_app_store_version(
+        self, app_id: str, version_string: str, platform: str = "IOS"
+    ) -> Optional[Dict[str, Any]]:
+        """
+        The App Store version with exactly this version string and platform, or None.
+
+        Reads ``GET /apps/{app_id}/appStoreVersions`` filtered by ``versionString`` and
+        ``platform``, all pages, and matches both again on this side in case the
+        filter matches more than asked.
+
+        Returns:
+            ``{"version_id", "version_string", "platform", "state", "app_store_state",
+            "release_type", "earliest_release_date", "build_id"}``. ``state`` is
+            Apple's ``appVersionState``, or ``appStoreState`` when only that is sent.
+
+        Raises:
+            ValidationError: The app ID is not a valid Apple ID.
+            PermissionError, NotFoundError, AppStoreConnectError: As the request fails.
+        """
+        app_id = validate_app_id(app_id)
+        result = self._get_all_pages(
+            f"/apps/{app_id}/appStoreVersions",
+            params={
+                "filter[versionString]": version_string,
+                "filter[platform]": platform,
+                "include": "build",
+                "limit": 200,
+            },
+        )
+        for item in result["data"]:
+            found = _version_dict(item)
+            if found["version_string"] == version_string and found["platform"] == platform:
+                return found
+        return None
+
+    def get_app_store_version(self, version_id: str) -> Dict[str, Any]:
+        """
+        One App Store version, from ``GET /appStoreVersions/{version_id}?include=build``.
+
+        Returns the same dict as ``find_app_store_version``.
+        """
+        response = self._make_request(
+            method="GET",
+            endpoint=f"/appStoreVersions/{version_id}",
+            params={"include": "build"},
+        )
+        return _version_dict(response.json()["data"])
+
+    def set_release_type(
+        self,
+        version_id: str,
+        release_type: str,
+        earliest_release_date: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Set how a version is released once approved, with ``PATCH /appStoreVersions/{id}``.
+
+        Args:
+            version_id: The App Store version's id.
+            release_type: ``MANUAL`` (release by hand), ``AFTER_APPROVAL`` or
+                ``SCHEDULED``.
+            earliest_release_date: ISO 8601 date and time; required for
+                ``SCHEDULED`` and refused for the others.
+
+        Returns:
+            The updated version, as ``find_app_store_version`` returns it.
+
+        Raises:
+            ValidationError: Unknown release type, or the date rule above (no request
+                is sent).
+        """
+        if release_type not in RELEASE_TYPES:
+            raise ValidationError(
+                f"release_type must be one of {sorted(RELEASE_TYPES)}, got {release_type!r}"
+            )
+        attributes: Dict[str, Any] = {"releaseType": release_type}
+        if release_type == "SCHEDULED":
+            if not earliest_release_date:
+                raise ValidationError("SCHEDULED needs earliest_release_date")
+            attributes["earliestReleaseDate"] = earliest_release_date
+        elif earliest_release_date is not None:
+            raise ValidationError("earliest_release_date is only for SCHEDULED")
+        response = self._make_request(
+            method="PATCH",
+            endpoint=f"/appStoreVersions/{version_id}",
+            data={"data": {"type": "appStoreVersions", "id": version_id, "attributes": attributes}},
+        )
+        return _version_dict(response.json()["data"])
+
+    # Phased Release Methods
+
+    def get_phased_release(self, version_id: str) -> Optional[Dict[str, Any]]:
+        """
+        A version's phased release, or None when it has none.
+
+        Reads ``GET /appStoreVersions/{version_id}/appStoreVersionPhasedRelease``.
+        Apple answers ``data: null`` (or 404) when there is none.
+
+        Returns:
+            ``{"id", "state", "start_date", "current_day_number",
+            "total_pause_duration"}``; ``state`` is INACTIVE, ACTIVE, PAUSED or COMPLETE.
+        """
+        try:
+            response = self._make_request(
+                method="GET",
+                endpoint=f"/appStoreVersions/{version_id}/appStoreVersionPhasedRelease",
+            )
+        except NotFoundError:
+            return None
+        item = (response.json() or {}).get("data")
+        return _phased_release_dict(item) if item else None
+
+    def create_phased_release(self, version_id: str) -> Dict[str, Any]:
+        """
+        Give a version a phased release, with ``POST /appStoreVersionPhasedReleases``.
+
+        Always created INACTIVE: the rollout starts when the version is released.
+        Returns the phased release as ``get_phased_release`` does.
+        """
+        data = {
+            "data": {
+                "type": "appStoreVersionPhasedReleases",
+                "attributes": {"phasedReleaseState": "INACTIVE"},
+                "relationships": {
+                    "appStoreVersion": {"data": {"type": "appStoreVersions", "id": version_id}}
+                },
+            }
+        }
+        response = self._make_request(
+            method="POST", endpoint="/appStoreVersionPhasedReleases", data=data
+        )
+        return _phased_release_dict(response.json()["data"])
+
+    def update_phased_release(self, phased_release_id: str, state: str) -> Dict[str, Any]:
+        """
+        Start, pause, resume or complete a rollout, with
+        ``PATCH /appStoreVersionPhasedReleases/{id}``.
+
+        ``state`` is ACTIVE (start or resume), PAUSED, or COMPLETE (release to
+        everyone now). Raises ValidationError for any other state, without a request.
+        """
+        if state not in PHASED_RELEASE_UPDATE_STATES:
+            raise ValidationError(
+                f"state must be one of {sorted(PHASED_RELEASE_UPDATE_STATES)}, got {state!r}"
+            )
+        response = self._make_request(
+            method="PATCH",
+            endpoint=f"/appStoreVersionPhasedReleases/{phased_release_id}",
+            data={
+                "data": {
+                    "type": "appStoreVersionPhasedReleases",
+                    "id": phased_release_id,
+                    "attributes": {"phasedReleaseState": state},
+                }
+            },
+        )
+        return _phased_release_dict(response.json()["data"])
+
+    def delete_phased_release(self, phased_release_id: str) -> None:
+        """
+        Remove a phased release, with ``DELETE /appStoreVersionPhasedReleases/{id}``.
+
+        Apple allows this only before the rollout starts.
+        """
+        self._make_request(
+            method="DELETE", endpoint=f"/appStoreVersionPhasedReleases/{phased_release_id}"
+        )
 
     def get_app_store_versions(self, app_id: str) -> Optional[Dict]:
         """
