@@ -15,6 +15,9 @@ from .exceptions import (
     ValidationError,
     NotFoundError,
     PermissionError,
+    ConflictError,
+    BuildProcessingError,
+    BuildWaitTimeout,
 )
 from . import utils
 
@@ -34,5 +37,8 @@ __all__ = [
     "ValidationError",
     "NotFoundError",
     "PermissionError",
+    "ConflictError",
+    "BuildProcessingError",
+    "BuildWaitTimeout",
     "utils",
 ]

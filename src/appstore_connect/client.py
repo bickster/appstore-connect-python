@@ -29,6 +29,7 @@ from .exceptions import (
     ValidationError,
     NotFoundError,
     PermissionError,
+    ConflictError,
 )
 from .utils import validate_app_id
 
@@ -172,8 +173,10 @@ class AppStoreConnectAPI:
     Args:
         key_id: Your App Store Connect API key ID
         issuer_id: Your App Store Connect API issuer ID
-        private_key_path: Path to your .p8 private key file
-        vendor_number: Your vendor number for sales reports
+        private_key_path: Path to your .p8 private key file. Give this or
+            ``private_key``, not both.
+        vendor_number: Your vendor number. Needed only for sales and financial
+            reports; other calls work without it.
         app_ids: Optional list of app IDs to filter reports
         max_retries: How many times a GET is retried after a connection error,
             a timeout, or an HTTP 429/500/502/503/504. ``0`` disables retries.
@@ -182,6 +185,8 @@ class AppStoreConnectAPI:
         timeout: Per-request timeout in seconds (connect and read).
         max_retry_wait: Longest single wait, in seconds. A ``Retry-After`` longer
             than this is not waited out: the error is raised at once.
+        private_key: The .p8 key's PEM text, keyword only, instead of a file. A CI
+            job can pass a key held in a secret without writing it to disk.
     """
 
     BASE_URL = "https://api.appstoreconnect.apple.com/v1"
@@ -191,18 +196,21 @@ class AppStoreConnectAPI:
         self,
         key_id: str,
         issuer_id: str,
-        private_key_path: Union[str, Path],
-        vendor_number: str,
+        private_key_path: Optional[Union[str, Path]] = None,
+        vendor_number: Optional[str] = None,
         app_ids: Optional[List[str]] = None,
         max_retries: int = 3,
         backoff_factor: float = 1.0,
         timeout: float = 30.0,
         max_retry_wait: float = 60.0,
+        *,
+        private_key: Optional[str] = None,
     ):
         """Initialize the App Store Connect API client."""
         self.key_id = key_id
         self.issuer_id = issuer_id
-        self.private_key_path = Path(private_key_path)
+        self.private_key_path: Optional[Path] = Path(private_key_path) if private_key_path else None
+        self._private_key = private_key
         self.vendor_number = vendor_number
         self.app_ids = app_ids or []
         self._token: Optional[str] = None
@@ -222,14 +230,32 @@ class AppStoreConnectAPI:
         self.max_retry_wait = max_retry_wait
 
         # Validate required parameters
-        if not all([key_id, issuer_id, private_key_path, vendor_number]):
+        if not all([key_id, issuer_id]):
             raise ValidationError("Missing required authentication parameters")
+        if private_key_path and private_key:
+            raise ValidationError("Give private_key_path or private_key, not both")
+        if not private_key_path and not private_key:
+            raise ValidationError(
+                "Missing required authentication parameters: give private_key_path or private_key"
+            )
 
-        if not self.private_key_path.exists():
+        if self.private_key_path is not None and not self.private_key_path.exists():
             raise ValidationError(f"Private key file not found: {private_key_path}")
 
+    def _require_vendor_number(self) -> str:
+        """The vendor number, which sales and financial reports need."""
+        if not self.vendor_number:
+            raise ValidationError(
+                "vendor_number is required for sales and financial reports; "
+                "pass it to AppStoreConnectAPI"
+            )
+        return self.vendor_number
+
     def _load_private_key(self) -> str:
-        """Load the private key from file."""
+        """The private key's PEM text, from ``private_key`` or the key file."""
+        if self._private_key:
+            return self._private_key
+        assert self.private_key_path is not None  # checked in __init__
         try:
             with open(self.private_key_path, "r") as f:
                 return f.read()
@@ -357,25 +383,49 @@ class AppStoreConnectAPI:
                     continue
             break
 
-        # Handle different HTTP status codes
-        if response.status_code == 401:
-            raise AuthenticationError("Authentication failed - check credentials")
-        elif response.status_code == 403:
-            raise PermissionError("Insufficient permissions for this operation")
-        elif response.status_code == 404:
-            raise NotFoundError("Requested resource not found")
-        elif response.status_code == 429:
-            raise RateLimitError("Rate limit exceeded")
-        elif response.status_code >= 400:
-            try:
-                error_data = response.json()
-                error_msg = error_data.get("errors", [{}])[0].get("detail", response.text)
-            except Exception:
-                error_msg = response.text
-            logging.error(f"API Error {response.status_code}: {error_msg}")
-            raise AppStoreConnectError(f"API Error {response.status_code}: {error_msg}")
+        if response.status_code >= 400:
+            raise self._error_from_response(response)
 
         return response
+
+    @staticmethod
+    def _error_from_response(response: requests.Response) -> AppStoreConnectError:
+        """
+        The exception for an HTTP error response, carrying Apple's error detail.
+
+        The message is the long-standing text for the status (so existing matches
+        keep working) followed by Apple's first ``detail``. It never includes the
+        request's headers or body.
+        """
+        status = response.status_code
+        try:
+            body = response.json()
+        except Exception:
+            body = None
+        raw_errors = body.get("errors") if isinstance(body, dict) else None
+        errors = (
+            [e for e in raw_errors if isinstance(e, dict)] if isinstance(raw_errors, list) else []
+        )
+        detail = next(
+            (e["detail"] for e in errors if isinstance(e.get("detail"), str) and e["detail"]),
+            None,
+        )
+
+        mapped = {
+            401: (AuthenticationError, "Authentication failed - check credentials"),
+            403: (PermissionError, "Insufficient permissions for this operation"),
+            404: (NotFoundError, "Requested resource not found"),
+            429: (RateLimitError, "Rate limit exceeded"),
+        }
+        if status in mapped:
+            cls, base = mapped[status]
+            message = f"{base}: {detail}" if detail else base
+            return cls(message, status_code=status, errors=errors)
+
+        message = f"API Error {status}: {detail if detail else response.text}"
+        logging.error(message)
+        cls = ConflictError if status == 409 else AppStoreConnectError
+        return cls(message, status_code=status, errors=errors)
 
     def _backoff_delay(self, attempt: int) -> float:
         """Exponential backoff with jitter for retry number ``attempt`` (1-based)."""
@@ -448,13 +498,14 @@ class AppStoreConnectAPI:
         version: Optional[str],
     ) -> requests.Response:
         """Request a salesReports file and return the raw response."""
+        vendor_number = self._require_vendor_number()
         report_day = report_date.date() if hasattr(report_date, "date") else report_date
         params = {
             "filter[frequency]": frequency,
             "filter[reportDate]": self._format_report_date(report_day, frequency),
             "filter[reportSubType]": report_subtype,
             "filter[reportType]": report_type,
-            "filter[vendorNumber]": self.vendor_number,
+            "filter[vendorNumber]": vendor_number,
             "filter[version]": version or REPORT_VERSIONS.get(report_type, "1_1"),
         }
         return self._make_request(url=self.REPORT_URL, params=params)  # type: ignore[no-any-return]
@@ -588,7 +639,7 @@ class AppStoreConnectAPI:
             "filter[regionCode]": region,
             "filter[reportDate]": f"{year}-{month:02d}",
             "filter[reportType]": "FINANCIAL",
-            "filter[vendorNumber]": self.vendor_number,
+            "filter[vendorNumber]": self._require_vendor_number(),
         }
 
         response = self._make_request(url=self.REPORT_URL, params=params)

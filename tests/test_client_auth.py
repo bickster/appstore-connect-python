@@ -4,7 +4,11 @@ Focus on achieving 100% coverage of authentication-related code.
 """
 
 import pytest
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
+
+import jwt
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from unittest.mock import Mock, patch, mock_open
 from pathlib import Path
 
@@ -186,17 +190,16 @@ class TestInitializationEdgeCases:
             assert isinstance(api.private_key_path, Path)
 
     def test_init_empty_vendor_number(self):
-        """Test initialization with empty vendor number."""
+        """An empty vendor number is allowed until a report needs it (1.2.0)."""
         with patch("pathlib.Path.exists", return_value=True):
-            with pytest.raises(ValidationError) as exc_info:
-                AppStoreConnectAPI(
-                    key_id="test_key",
-                    issuer_id="test_issuer",
-                    private_key_path="/tmp/test.p8",
-                    vendor_number="",  # Empty vendor number
-                )
-
-            assert "Missing required authentication parameters" in str(exc_info.value)
+            api = AppStoreConnectAPI(
+                key_id="test_key",
+                issuer_id="test_issuer",
+                private_key_path="/tmp/test.p8",
+                vendor_number="",  # Empty vendor number
+            )
+        with pytest.raises(ValidationError, match="vendor_number"):
+            api.get_report_bytes(date(2026, 12, 1), "SALES")
 
     def test_init_none_parameters(self):
         """Test initialization with None parameters."""
@@ -230,3 +233,58 @@ class TestHeaderGeneration:
                 assert headers["Authorization"] == "Bearer test_token_value"
                 assert headers["Content-Type"] == "application/json"
                 assert len(headers) == 2
+
+
+@pytest.fixture
+def pem():
+    """A throwaway P-256 private key, PEM text, made for this test run only."""
+    key = ec.generate_private_key(ec.SECP256R1())
+    return key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode()
+
+
+@pytest.fixture
+def tmp_key_file(tmp_path, pem):
+    path = tmp_path / "AuthKey_TEST.p8"
+    path.write_text(pem)
+    return str(path)
+
+
+class TestCiCredentials:
+    """A CI job: the key as a PEM string, and no vendor number."""
+
+    def test_pem_string_replaces_key_file(self, pem):
+        api = AppStoreConnectAPI("KEY", "ISSUER", private_key=pem)
+        assert jwt.get_unverified_header(api._generate_token())["kid"] == "KEY"
+
+    def test_key_file_and_pem_together_is_refused(self, pem):
+        with pytest.raises(ValidationError, match="private_key_path or private_key, not both"):
+            AppStoreConnectAPI("KEY", "ISSUER", "/tmp/k.p8", private_key=pem)
+
+    def test_no_key_at_all_is_refused(self):
+        with pytest.raises(ValidationError, match="private_key_path or private_key"):
+            AppStoreConnectAPI("KEY", "ISSUER")
+
+    def test_vendor_number_is_optional_until_a_report_is_asked_for(self, pem):
+        api = AppStoreConnectAPI("KEY", "ISSUER", private_key=pem)
+        with patch.object(api, "_make_request") as request:
+            with pytest.raises(ValidationError, match="vendor_number"):
+                api.get_sales_report(date(2026, 12, 1))
+            with pytest.raises(ValidationError, match="vendor_number"):
+                api.get_financial_report(2026, 11)
+            with pytest.raises(ValidationError, match="vendor_number"):
+                api.get_report_bytes(date(2026, 12, 1), "SALES")
+        request.assert_not_called()
+
+    def test_positional_calls_still_work(self, tmp_key_file):
+        api = AppStoreConnectAPI("KEY", "ISSUER", tmp_key_file, "123")
+        assert api.vendor_number == "123"
+        assert jwt.get_unverified_header(api._generate_token())["kid"] == "KEY"
+
+    def test_the_pem_is_not_in_the_clients_repr_or_errors(self, pem):
+        api = AppStoreConnectAPI("KEY", "ISSUER", private_key=pem)
+        assert "PRIVATE KEY" not in repr(api)
+        assert "PRIVATE KEY" not in str(vars(api).get("private_key_path"))
