@@ -5,9 +5,46 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.2.0] - 2026-12-02
+
+### Upgrading: behavior changes
+- `get_editable_version(app_id, platform="IOS")` returns only a version of that platform
+  in a state Apple lets you edit (PREPARE_FOR_SUBMISSION, DEVELOPER_REJECTED, REJECTED,
+  METADATA_REJECTED). It **no longer returns a version waiting for review or in review**,
+  and it no longer returns another platform's version. Callers that relied on getting an
+  in-review version get `None`, and `update_app_description`, `update_app_keywords` and
+  `update_promotional_text` then raise `ValidationError` ("No editable version found").
+- `get_app_store_versions()` returns `{"data": [...], "included": [...]}` across every
+  page, newest version first. Apple's `links` and `meta` are no longer passed through.
+- HTTP error messages now end with Apple's own `detail` (the old text is still the start
+  of the message), and the exceptions carry `status_code` and `errors`. A 409 raises
+  `ConflictError`, a subclass of `AppStoreConnectError`, where it used to raise
+  `AppStoreConnectError` itself.
+- `vendor_number` is optional: a client without one is created, and the sales, financial
+  and subscription reports raise `ValidationError` when it is missing. An empty
+  `vendor_number` used to fail at construction.
 
 ### Added
+- Release setup, for a release step after a build is uploaded (no method submits or
+  releases a version; writes are never retried):
+  - `find_app_store_version`, `get_app_store_version`, `set_release_type`, and a
+    `release_type=` keyword on `create_app_store_version`.
+  - `get_phased_release`, `create_phased_release` (always INACTIVE),
+    `update_phased_release` (ACTIVE, PAUSED, COMPLETE) and `delete_phased_release`.
+  - `find_build` (by marketing version and build number, through `GET /builds`; a key
+    refused that path gets `PermissionError`, never `None`) and `wait_for_build` (polls
+    until VALID; `BuildProcessingError` on FAILED, INVALID or expired; `BuildWaitTimeout`
+    saying "never listed" or "still PROCESSING").
+  - `get_version_build` and `attach_build`.
+  - `get_beta_groups`, `get_beta_group_build_ids` and `add_build_to_beta_group`.
+- `AppStoreConnectAPI(private_key=...)`: the key's PEM text instead of a file.
+- Exceptions `ConflictError`, `BuildProcessingError` and `BuildWaitTimeout`, exported from
+  the package.
+- A `reports` extra (`pandas>=2.0.0`). Nothing imports pandas at module load any more;
+  a report without pandas raises `ImportError` naming
+  `apple-appstore-connect-client[reports]`. pandas stays a default dependency in 1.x.
+- `examples/release_setup_readonly.py`: a read-only look at a version, its phased release,
+  a build and the beta groups.
 - `get_builds(app_id)`: every build uploaded for an app (build number, upload date,
   processing state, expiry), newest upload first, from `GET /apps/{id}/builds` with all
   pages followed. It works with API keys that are refused `GET /builds`.

@@ -5,7 +5,9 @@ This module provides high-level functions for processing and analyzing
 App Store Connect reports with common business logic.
 """
 
-import pandas as pd
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
 from datetime import date, timedelta
 from typing import Dict, List, Optional, Any
 from .client import AppStoreConnectAPI
@@ -15,6 +17,10 @@ from .utils import (
     format_currency,
 )
 from .exceptions import ValidationError
+from ._optional import require_pandas
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 
 class ReportProcessor:
@@ -46,6 +52,9 @@ class ReportProcessor:
         Returns:
             Dictionary containing sales summary and metrics
         """
+        require_pandas()
+        import pandas as pd
+
         # Fetch sales data
         reports = self.api.fetch_multiple_days(days, start_date, end_date)
         sales_df = combine_dataframes(reports.get("sales", []), sort_by="report_date")
@@ -376,6 +385,9 @@ class ReportProcessor:
             days: Number of days to analyze
             include_details: Whether to include detailed breakdowns
         """
+        require_pandas()
+        import pandas as pd
+
         summary = self.get_sales_summary(days=days)
 
         # Create summary DataFrame
@@ -456,6 +468,9 @@ class ReportProcessor:
         Returns:
             DataFrame grouped by Apple Identifier with aggregated metrics
         """
+        require_pandas()
+        import pandas as pd
+
         if df.empty or "Apple Identifier" not in df.columns:
             return pd.DataFrame()
 
@@ -486,6 +501,9 @@ class ReportProcessor:
         Returns:
             DataFrame grouped by Country Code with aggregated metrics
         """
+        require_pandas()
+        import pandas as pd
+
         if df.empty or "Country Code" not in df.columns:
             return pd.DataFrame()
 
@@ -515,6 +533,9 @@ class ReportProcessor:
         Returns:
             DataFrame grouped by report_date with aggregated metrics
         """
+        require_pandas()
+        import pandas as pd
+
         if df.empty or "report_date" not in df.columns:
             return pd.DataFrame()
 

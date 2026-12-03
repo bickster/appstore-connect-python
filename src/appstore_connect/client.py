@@ -6,19 +6,24 @@ Apple App Store Connect API, supporting both sales reporting and
 metadata management operations.
 """
 
+from __future__ import annotations
+
 import jwt
 import re
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 import time
 import random
 import requests
 from datetime import datetime, timedelta, timezone, date
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Union, Any
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 import gzip
 import io
 import zlib
-import pandas as pd
+from typing import TYPE_CHECKING
 from ratelimit import limits, sleep_and_retry
 import logging
 
@@ -29,13 +34,21 @@ from .exceptions import (
     ValidationError,
     NotFoundError,
     PermissionError,
+    ConflictError,
+    BuildProcessingError,
+    BuildWaitTimeout,
 )
 from .utils import validate_app_id
+from ._optional import require_pandas
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 logger = logging.getLogger(__name__)
 
 # Indirection so tests can skip the real waits.
 _sleep = time.sleep
+_monotonic = time.monotonic
 
 # HTTP statuses worth retrying: rate limiting and transient server/gateway errors.
 RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
@@ -97,6 +110,62 @@ _API_ORIGIN = "https://api.appstoreconnect.apple.com/"
 EDITABLE_APP_STORE_STATES = frozenset(
     {"PREPARE_FOR_SUBMISSION", "DEVELOPER_REJECTED", "REJECTED", "METADATA_REJECTED"}
 )
+
+
+# releaseType values of an App Store version.
+RELEASE_TYPES = frozenset({"MANUAL", "AFTER_APPROVAL", "SCHEDULED"})
+
+# States a phased release can be moved to with update_phased_release.
+PHASED_RELEASE_UPDATE_STATES = frozenset({"ACTIVE", "PAUSED", "COMPLETE"})
+
+
+def _parse_ec_private_key(pem: str) -> ec.EllipticCurvePrivateKey:
+    """
+    An App Store Connect .p8 key (PEM text) as a key object.
+
+    Raises ValidationError without repeating any of the text, since it is a secret.
+    """
+    try:
+        key = serialization.load_pem_private_key(pem.encode(), password=None)
+    except (ValueError, TypeError, UnsupportedAlgorithm):
+        raise ValidationError("private_key is not a PEM private key") from None
+    if not isinstance(key, ec.EllipticCurvePrivateKey):
+        raise ValidationError("private_key must be an EC (ES256) App Store Connect key")
+    return key
+
+
+def _related_id(item: Dict[str, Any], name: str) -> Optional[str]:
+    """The id of a to-one relationship, or None when it is empty or absent."""
+    ref = ((item.get("relationships") or {}).get(name) or {}).get("data")
+    return ref.get("id") if isinstance(ref, dict) else None
+
+
+def _version_dict(item: Dict[str, Any]) -> Dict[str, Any]:
+    """An appStoreVersions resource as the snake_case dict the version methods return."""
+    attributes = item.get("attributes") or {}
+    return {
+        "version_id": item.get("id"),
+        "version_string": attributes.get("versionString"),
+        "platform": attributes.get("platform"),
+        # appVersionState replaces the deprecated appStoreState; older answers lack it.
+        "state": attributes.get("appVersionState") or attributes.get("appStoreState"),
+        "app_store_state": attributes.get("appStoreState"),
+        "release_type": attributes.get("releaseType"),
+        "earliest_release_date": attributes.get("earliestReleaseDate"),
+        "build_id": _related_id(item, "build"),
+    }
+
+
+def _phased_release_dict(item: Dict[str, Any]) -> Dict[str, Any]:
+    """An appStoreVersionPhasedReleases resource as a snake_case dict."""
+    attributes = item.get("attributes") or {}
+    return {
+        "id": item.get("id"),
+        "state": attributes.get("phasedReleaseState"),
+        "start_date": attributes.get("startDate"),
+        "current_day_number": attributes.get("currentDayNumber"),
+        "total_pause_duration": attributes.get("totalPauseDuration"),
+    }
 
 
 def _sortable_timestamp(value: Optional[str]) -> float:
@@ -172,8 +241,10 @@ class AppStoreConnectAPI:
     Args:
         key_id: Your App Store Connect API key ID
         issuer_id: Your App Store Connect API issuer ID
-        private_key_path: Path to your .p8 private key file
-        vendor_number: Your vendor number for sales reports
+        private_key_path: Path to your .p8 private key file. Give this or
+            ``private_key``, not both.
+        vendor_number: Your vendor number. Needed only for sales and financial
+            reports; other calls work without it.
         app_ids: Optional list of app IDs to filter reports
         max_retries: How many times a GET is retried after a connection error,
             a timeout, or an HTTP 429/500/502/503/504. ``0`` disables retries.
@@ -182,6 +253,8 @@ class AppStoreConnectAPI:
         timeout: Per-request timeout in seconds (connect and read).
         max_retry_wait: Longest single wait, in seconds. A ``Retry-After`` longer
             than this is not waited out: the error is raised at once.
+        private_key: The .p8 key's PEM text, keyword only, instead of a file. A CI
+            job can pass a key held in a secret without writing it to disk.
     """
 
     BASE_URL = "https://api.appstoreconnect.apple.com/v1"
@@ -191,18 +264,25 @@ class AppStoreConnectAPI:
         self,
         key_id: str,
         issuer_id: str,
-        private_key_path: Union[str, Path],
-        vendor_number: str,
+        private_key_path: Optional[Union[str, Path]] = None,
+        vendor_number: Optional[str] = None,
         app_ids: Optional[List[str]] = None,
         max_retries: int = 3,
         backoff_factor: float = 1.0,
         timeout: float = 30.0,
         max_retry_wait: float = 60.0,
+        *,
+        private_key: Optional[str] = None,
     ):
         """Initialize the App Store Connect API client."""
         self.key_id = key_id
         self.issuer_id = issuer_id
-        self.private_key_path = Path(private_key_path)
+        self.private_key_path: Optional[Path] = Path(private_key_path) if private_key_path else None
+        # A PEM given as text is parsed once into a key object, so the text itself is
+        # never kept on the client (vars(client) or a debugger would show it).
+        self._signing_key: Optional[ec.EllipticCurvePrivateKey] = None
+        if private_key and not private_key_path:
+            self._signing_key = _parse_ec_private_key(private_key)
         self.vendor_number = vendor_number
         self.app_ids = app_ids or []
         self._token: Optional[str] = None
@@ -222,14 +302,32 @@ class AppStoreConnectAPI:
         self.max_retry_wait = max_retry_wait
 
         # Validate required parameters
-        if not all([key_id, issuer_id, private_key_path, vendor_number]):
+        if not all([key_id, issuer_id]):
             raise ValidationError("Missing required authentication parameters")
+        if private_key_path and private_key:
+            raise ValidationError("Give private_key_path or private_key, not both")
+        if not private_key_path and not private_key:
+            raise ValidationError(
+                "Missing required authentication parameters: give private_key_path or private_key"
+            )
 
-        if not self.private_key_path.exists():
+        if self.private_key_path is not None and not self.private_key_path.exists():
             raise ValidationError(f"Private key file not found: {private_key_path}")
 
-    def _load_private_key(self) -> str:
-        """Load the private key from file."""
+    def _require_vendor_number(self) -> str:
+        """The vendor number, which sales and financial reports need."""
+        if not self.vendor_number:
+            raise ValidationError(
+                "vendor_number is required for sales and financial reports; "
+                "pass it to AppStoreConnectAPI"
+            )
+        return self.vendor_number
+
+    def _load_private_key(self) -> Union[str, ec.EllipticCurvePrivateKey]:
+        """The signing key: the parsed ``private_key``, or the key file's PEM text."""
+        if self._signing_key is not None:
+            return self._signing_key
+        assert self.private_key_path is not None  # checked in __init__
         try:
             with open(self.private_key_path, "r") as f:
                 return f.read()
@@ -357,25 +455,49 @@ class AppStoreConnectAPI:
                     continue
             break
 
-        # Handle different HTTP status codes
-        if response.status_code == 401:
-            raise AuthenticationError("Authentication failed - check credentials")
-        elif response.status_code == 403:
-            raise PermissionError("Insufficient permissions for this operation")
-        elif response.status_code == 404:
-            raise NotFoundError("Requested resource not found")
-        elif response.status_code == 429:
-            raise RateLimitError("Rate limit exceeded")
-        elif response.status_code >= 400:
-            try:
-                error_data = response.json()
-                error_msg = error_data.get("errors", [{}])[0].get("detail", response.text)
-            except Exception:
-                error_msg = response.text
-            logging.error(f"API Error {response.status_code}: {error_msg}")
-            raise AppStoreConnectError(f"API Error {response.status_code}: {error_msg}")
+        if response.status_code >= 400:
+            raise self._error_from_response(response)
 
         return response
+
+    @staticmethod
+    def _error_from_response(response: requests.Response) -> AppStoreConnectError:
+        """
+        The exception for an HTTP error response, carrying Apple's error detail.
+
+        The message is the long-standing text for the status (so existing matches
+        keep working) followed by Apple's first ``detail``. It never includes the
+        request's headers or body.
+        """
+        status = response.status_code
+        try:
+            body = response.json()
+        except Exception:
+            body = None
+        raw_errors = body.get("errors") if isinstance(body, dict) else None
+        errors = (
+            [e for e in raw_errors if isinstance(e, dict)] if isinstance(raw_errors, list) else []
+        )
+        detail = next(
+            (e["detail"] for e in errors if isinstance(e.get("detail"), str) and e["detail"]),
+            None,
+        )
+
+        mapped = {
+            401: (AuthenticationError, "Authentication failed - check credentials"),
+            403: (PermissionError, "Insufficient permissions for this operation"),
+            404: (NotFoundError, "Requested resource not found"),
+            429: (RateLimitError, "Rate limit exceeded"),
+        }
+        if status in mapped:
+            cls, base = mapped[status]
+            message = f"{base}: {detail}" if detail else base
+            return cls(message, status_code=status, errors=errors)
+
+        message = f"API Error {status}: {detail if detail else response.text}"
+        logging.error(message)
+        cls = ConflictError if status == 409 else AppStoreConnectError
+        return cls(message, status_code=status, errors=errors)
 
     def _backoff_delay(self, attempt: int) -> float:
         """Exponential backoff with jitter for retry number ``attempt`` (1-based)."""
@@ -448,13 +570,14 @@ class AppStoreConnectAPI:
         version: Optional[str],
     ) -> requests.Response:
         """Request a salesReports file and return the raw response."""
+        vendor_number = self._require_vendor_number()
         report_day = report_date.date() if hasattr(report_date, "date") else report_date
         params = {
             "filter[frequency]": frequency,
             "filter[reportDate]": self._format_report_date(report_day, frequency),
             "filter[reportSubType]": report_subtype,
             "filter[reportType]": report_type,
-            "filter[vendorNumber]": self.vendor_number,
+            "filter[vendorNumber]": vendor_number,
             "filter[version]": version or REPORT_VERSIONS.get(report_type, "1_1"),
         }
         return self._make_request(url=self.REPORT_URL, params=params)  # type: ignore[no-any-return]
@@ -538,6 +661,9 @@ class AppStoreConnectAPI:
             Apple expects dates in YYYY-MM-DD format in UTC.
             Reports are generated based on Pacific Time but accessed via UTC dates.
         """
+        require_pandas()
+        import pandas as pd
+
         if hasattr(report_date, "date"):
             report_date = report_date.date()
 
@@ -584,11 +710,14 @@ class AppStoreConnectAPI:
         Returns:
             DataFrame containing financial data
         """
+        require_pandas()
+        import pandas as pd
+
         params = {
             "filter[regionCode]": region,
             "filter[reportDate]": f"{year}-{month:02d}",
             "filter[reportType]": "FINANCIAL",
-            "filter[vendorNumber]": self.vendor_number,
+            "filter[vendorNumber]": self._require_vendor_number(),
         }
 
         response = self._make_request(url=self.REPORT_URL, params=params)
@@ -804,16 +933,30 @@ class AppStoreConnectAPI:
     # App Store Version Methods
 
     def create_app_store_version(
-        self, app_id: str, version_string: str, platform: str = "IOS"
+        self,
+        app_id: str,
+        version_string: str,
+        platform: str = "IOS",
+        *,
+        release_type: Optional[str] = None,
     ) -> Optional[Dict]:
-        """Create a new App Store version."""
+        """
+        Create a new App Store version.
+
+        ``release_type`` (``MANUAL``, ``AFTER_APPROVAL`` or ``SCHEDULED``) is set in the
+        same request when given. Returns Apple's response body on 201, else ``None``.
+        """
+        attributes: Dict[str, Any] = {"platform": platform, "versionString": version_string}
+        if release_type is not None:
+            if release_type not in RELEASE_TYPES:
+                raise ValidationError(
+                    f"release_type must be one of {sorted(RELEASE_TYPES)}, got {release_type!r}"
+                )
+            attributes["releaseType"] = release_type
         data = {
             "data": {
                 "type": "appStoreVersions",
-                "attributes": {
-                    "platform": platform,
-                    "versionString": version_string,
-                },
+                "attributes": attributes,
                 "relationships": {"app": {"data": {"type": "apps", "id": app_id}}},
             }
         }
@@ -821,6 +964,179 @@ class AppStoreConnectAPI:
         if response.status_code == 201:
             return response.json()  # type: ignore[no-any-return]
         return None
+
+    def find_app_store_version(
+        self, app_id: str, version_string: str, platform: str = "IOS"
+    ) -> Optional[Dict[str, Any]]:
+        """
+        The App Store version with exactly this version string and platform, or None.
+
+        Reads ``GET /apps/{app_id}/appStoreVersions`` filtered by ``versionString`` and
+        ``platform``, all pages, and matches both again on this side in case the
+        filter matches more than asked.
+
+        Returns:
+            ``{"version_id", "version_string", "platform", "state", "app_store_state",
+            "release_type", "earliest_release_date", "build_id"}``. ``state`` is
+            Apple's ``appVersionState``, or ``appStoreState`` when only that is sent.
+
+        Raises:
+            ValidationError: The app ID is not a valid Apple ID.
+            PermissionError, NotFoundError, AppStoreConnectError: As the request fails.
+        """
+        app_id = validate_app_id(app_id)
+        result = self._get_all_pages(
+            f"/apps/{app_id}/appStoreVersions",
+            params={
+                "filter[versionString]": version_string,
+                "filter[platform]": platform,
+                "include": "build",
+                "limit": 200,
+            },
+        )
+        for item in result["data"]:
+            found = _version_dict(item)
+            if found["version_string"] == version_string and found["platform"] == platform:
+                return found
+        return None
+
+    def get_app_store_version(self, version_id: str) -> Dict[str, Any]:
+        """
+        One App Store version, from ``GET /appStoreVersions/{version_id}?include=build``.
+
+        Returns the same dict as ``find_app_store_version``.
+        """
+        response = self._make_request(
+            method="GET",
+            endpoint=f"/appStoreVersions/{version_id}",
+            params={"include": "build"},
+        )
+        return _version_dict(response.json()["data"])
+
+    def set_release_type(
+        self,
+        version_id: str,
+        release_type: str,
+        earliest_release_date: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Set how a version is released once approved, with ``PATCH /appStoreVersions/{id}``.
+
+        Args:
+            version_id: The App Store version's id.
+            release_type: ``MANUAL`` (release by hand), ``AFTER_APPROVAL`` or
+                ``SCHEDULED``.
+            earliest_release_date: ISO 8601 date and time; required for
+                ``SCHEDULED`` and refused for the others.
+
+        Returns:
+            The updated version, as ``find_app_store_version`` returns it.
+
+        Raises:
+            ValidationError: Unknown release type, or the date rule above (no request
+                is sent).
+        """
+        if release_type not in RELEASE_TYPES:
+            raise ValidationError(
+                f"release_type must be one of {sorted(RELEASE_TYPES)}, got {release_type!r}"
+            )
+        attributes: Dict[str, Any] = {"releaseType": release_type}
+        if release_type == "SCHEDULED":
+            if not earliest_release_date:
+                raise ValidationError("SCHEDULED needs earliest_release_date")
+            attributes["earliestReleaseDate"] = earliest_release_date
+        elif earliest_release_date is not None:
+            raise ValidationError("earliest_release_date is only for SCHEDULED")
+        else:
+            # Clear any date left from an earlier SCHEDULED setting.
+            attributes["earliestReleaseDate"] = None
+        response = self._make_request(
+            method="PATCH",
+            endpoint=f"/appStoreVersions/{version_id}",
+            data={"data": {"type": "appStoreVersions", "id": version_id, "attributes": attributes}},
+        )
+        return _version_dict(response.json()["data"])
+
+    # Phased Release Methods
+
+    def get_phased_release(self, version_id: str) -> Optional[Dict[str, Any]]:
+        """
+        A version's phased release, or None when it has none.
+
+        Reads ``GET /appStoreVersions/{version_id}/appStoreVersionPhasedRelease``.
+        Apple answers ``data: null`` (or 404) when there is none. A 404 can also mean
+        the version id doesn't exist, so check the id first (for example with
+        ``get_app_store_version``) when it comes from outside.
+
+        Returns:
+            ``{"id", "state", "start_date", "current_day_number",
+            "total_pause_duration"}``; ``state`` is INACTIVE, ACTIVE, PAUSED or COMPLETE.
+        """
+        try:
+            response = self._make_request(
+                method="GET",
+                endpoint=f"/appStoreVersions/{version_id}/appStoreVersionPhasedRelease",
+            )
+        except NotFoundError:
+            return None
+        item = (response.json() or {}).get("data")
+        return _phased_release_dict(item) if item else None
+
+    def create_phased_release(self, version_id: str) -> Dict[str, Any]:
+        """
+        Give a version a phased release, with ``POST /appStoreVersionPhasedReleases``.
+
+        Always created INACTIVE: the rollout starts when the version is released.
+        Returns the phased release as ``get_phased_release`` does.
+        """
+        data = {
+            "data": {
+                "type": "appStoreVersionPhasedReleases",
+                "attributes": {"phasedReleaseState": "INACTIVE"},
+                "relationships": {
+                    "appStoreVersion": {"data": {"type": "appStoreVersions", "id": version_id}}
+                },
+            }
+        }
+        response = self._make_request(
+            method="POST", endpoint="/appStoreVersionPhasedReleases", data=data
+        )
+        return _phased_release_dict(response.json()["data"])
+
+    def update_phased_release(self, phased_release_id: str, state: str) -> Dict[str, Any]:
+        """
+        Start, pause, resume or complete a rollout, with
+        ``PATCH /appStoreVersionPhasedReleases/{id}``.
+
+        ``state`` is ACTIVE (start or resume), PAUSED, or COMPLETE (release to
+        everyone now). Raises ValidationError for any other state, without a request.
+        """
+        if state not in PHASED_RELEASE_UPDATE_STATES:
+            raise ValidationError(
+                f"state must be one of {sorted(PHASED_RELEASE_UPDATE_STATES)}, got {state!r}"
+            )
+        response = self._make_request(
+            method="PATCH",
+            endpoint=f"/appStoreVersionPhasedReleases/{phased_release_id}",
+            data={
+                "data": {
+                    "type": "appStoreVersionPhasedReleases",
+                    "id": phased_release_id,
+                    "attributes": {"phasedReleaseState": state},
+                }
+            },
+        )
+        return _phased_release_dict(response.json()["data"])
+
+    def delete_phased_release(self, phased_release_id: str) -> None:
+        """
+        Remove a phased release, with ``DELETE /appStoreVersionPhasedReleases/{id}``.
+
+        Apple allows this only before the rollout starts.
+        """
+        self._make_request(
+            method="DELETE", endpoint=f"/appStoreVersionPhasedReleases/{phased_release_id}"
+        )
 
     def get_app_store_versions(self, app_id: str) -> Optional[Dict]:
         """
@@ -1077,6 +1393,208 @@ class AppStoreConnectAPI:
             )
         versions.sort(key=lambda v: _sortable_timestamp(v["created_date"]), reverse=True)
         return versions
+
+    def find_build(
+        self, app_id: str, version_string: str, build_number: str, platform: str = "IOS"
+    ) -> Optional[Dict[str, Any]]:
+        """
+        The build uploaded as ``version_string (build_number)``, or None if not listed.
+
+        Reads ``GET /builds`` filtered by app, marketing version (``preReleaseVersion``),
+        build number and platform, all pages. Unlike ``get_builds``, this path needs a
+        key that may read ``/builds`` itself; a key that may not gets
+        ``PermissionError`` with Apple's detail, never None, so a caller waiting for an
+        upload doesn't wait out a permission problem. A new upload takes a few minutes
+        to be listed.
+
+        Returns:
+            ``get_builds``' dict plus ``"version_string"`` and
+            ``"uses_non_exempt_encryption"``.
+
+        Raises:
+            AppStoreConnectError: More than one build matches exactly.
+            ValidationError: The app ID is not a valid Apple ID.
+        """
+        app_id = validate_app_id(app_id)
+        result = self._get_all_pages(
+            "/builds",
+            params={
+                "filter[app]": app_id,
+                "filter[preReleaseVersion.version]": version_string,
+                "filter[version]": build_number,
+                "filter[preReleaseVersion.platform]": platform,
+                "fields[builds]": (
+                    "version,uploadedDate,processingState,expired,expirationDate,"
+                    "minOsVersion,usesNonExemptEncryption"
+                ),
+                "limit": 200,
+            },
+        )
+        matches = [
+            item
+            for item in result["data"]
+            if (item.get("attributes") or {}).get("version") == build_number
+        ]
+        if len(matches) > 1:
+            raise AppStoreConnectError(
+                f"App Store Connect lists more than one {version_string} ({build_number})"
+            )
+        if not matches:
+            return None
+        attributes = matches[0].get("attributes") or {}
+        return {
+            "id": matches[0].get("id"),
+            "build_number": attributes.get("version"),
+            "version_string": version_string,
+            "uploaded_date": attributes.get("uploadedDate"),
+            "processing_state": attributes.get("processingState"),
+            "expired": attributes.get("expired"),
+            "expiration_date": attributes.get("expirationDate"),
+            "min_os_version": attributes.get("minOsVersion"),
+            "uses_non_exempt_encryption": attributes.get("usesNonExemptEncryption"),
+        }
+
+    def wait_for_build(
+        self,
+        app_id: str,
+        version_string: str,
+        build_number: str,
+        *,
+        timeout: float = 2700.0,
+        interval: float = 60.0,
+        platform: str = "IOS",
+        on_poll: Optional[Callable[[Optional[Dict[str, Any]], float], None]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Poll ``find_build`` until the build is VALID, and return it.
+
+        Not listed yet, or PROCESSING: wait ``interval`` seconds (never past
+        ``timeout``) and poll again. ``on_poll(build_or_none, elapsed_seconds)`` is
+        called after each poll. Any error from ``find_build`` (403 included) is raised
+        at once.
+
+        Raises:
+            BuildProcessingError: The build is FAILED or INVALID, or has expired.
+            BuildWaitTimeout: Not VALID after ``timeout`` seconds; the message says
+                whether it was never listed or still processing.
+            ValidationError: ``interval`` is not positive or ``timeout`` is negative
+                (no request is sent).
+        """
+        if interval <= 0:
+            raise ValidationError("interval must be greater than 0 seconds")
+        if timeout < 0:
+            raise ValidationError("timeout must be 0 or more seconds")
+        start = _monotonic()
+        last_state: Optional[str] = None
+        while True:
+            build = self.find_build(app_id, version_string, build_number, platform)
+            elapsed = _monotonic() - start
+            if on_poll is not None:
+                on_poll(build, elapsed)
+            if build is not None:
+                last_state = build.get("processing_state")
+                if build.get("expired"):
+                    raise BuildProcessingError(
+                        f"{version_string} ({build_number}) has expired in App Store Connect"
+                    )
+                if last_state == "VALID":
+                    return build
+                if last_state in ("FAILED", "INVALID"):
+                    raise BuildProcessingError(
+                        f"{version_string} ({build_number}) is {last_state} in App Store Connect"
+                    )
+            remaining = timeout - elapsed
+            if remaining <= 0:
+                where = "never listed" if last_state is None else f"still {last_state}"
+                raise BuildWaitTimeout(
+                    f"{version_string} ({build_number}) is {where} after {elapsed:.0f}s"
+                )
+            _sleep(min(interval, remaining))
+
+    def get_version_build(self, version_id: str) -> Optional[Dict[str, Any]]:
+        """
+        The build attached to an App Store version, or None.
+
+        Reads ``GET /appStoreVersions/{version_id}/build``.
+
+        Returns:
+            ``{"id", "build_number", "processing_state", "uploaded_date"}``.
+        """
+        response = self._make_request(
+            method="GET", endpoint=f"/appStoreVersions/{version_id}/build"
+        )
+        item = (response.json() or {}).get("data")
+        if not item:
+            return None
+        attributes = item.get("attributes") or {}
+        return {
+            "id": item.get("id"),
+            "build_number": attributes.get("version"),
+            "processing_state": attributes.get("processingState"),
+            "uploaded_date": attributes.get("uploadedDate"),
+        }
+
+    def attach_build(self, version_id: str, build_id: str) -> None:
+        """
+        Attach a build to an App Store version.
+
+        Sends ``PATCH /appStoreVersions/{version_id}/relationships/build``; Apple
+        answers 204. Like every write, it is not retried.
+        """
+        self._make_request(
+            method="PATCH",
+            endpoint=f"/appStoreVersions/{version_id}/relationships/build",
+            data={"data": {"type": "builds", "id": build_id}},
+        )
+
+    # TestFlight Methods
+
+    def get_beta_groups(self, app_id: str) -> List[Dict[str, Any]]:
+        """
+        The app's TestFlight beta groups, in Apple's order.
+
+        Reads ``GET /apps/{app_id}/betaGroups``, all pages.
+
+        Returns:
+            ``{"id", "name", "is_internal", "has_access_to_all_builds"}`` per group.
+        """
+        app_id = validate_app_id(app_id)
+        result = self._get_all_pages(
+            f"/apps/{app_id}/betaGroups",
+            params={
+                "fields[betaGroups]": "name,isInternalGroup,hasAccessToAllBuilds",
+                "limit": 200,
+            },
+        )
+        return [
+            {
+                "id": item.get("id"),
+                "name": attributes.get("name"),
+                "is_internal": attributes.get("isInternalGroup"),
+                "has_access_to_all_builds": attributes.get("hasAccessToAllBuilds"),
+            }
+            for item in result["data"]
+            for attributes in [item.get("attributes") or {}]
+        ]
+
+    def get_beta_group_build_ids(self, group_id: str) -> Set[str]:
+        """The ids of every build in a beta group, from its ``relationships/builds``, all pages."""
+        result = self._get_all_pages(
+            f"/betaGroups/{group_id}/relationships/builds", params={"limit": 200}
+        )
+        return {item["id"] for item in result["data"] if item.get("id")}
+
+    def add_build_to_beta_group(self, group_id: str, build_id: str) -> None:
+        """
+        Add a build to a beta group.
+
+        Sends ``POST /betaGroups/{group_id}/relationships/builds``; Apple answers 204.
+        """
+        self._make_request(
+            method="POST",
+            endpoint=f"/betaGroups/{group_id}/relationships/builds",
+            data={"data": [{"type": "builds", "id": build_id}]},
+        )
 
     def update_app_store_version_localization(self, localization_id: str, data: Dict) -> bool:
         """Update App Store version localization (description, keywords, etc.)."""

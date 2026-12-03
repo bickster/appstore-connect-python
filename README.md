@@ -32,6 +32,11 @@ For development:
 pip install appstore-connect-client[dev]
 ```
 
+Only the sales, financial and subscription reports need pandas. It is still installed
+by default; a job that only manages versions, builds and TestFlight can leave it out
+(for example `pip install --no-deps` with its other dependencies listed), and a report
+then raises `ImportError` naming `apple-appstore-connect-client[reports]`.
+
 ## Quick Start
 
 ```python
@@ -148,6 +153,27 @@ batch_updates = {
     '987654321': {'subtitle': 'Entertainment Hub'}
 }
 results = manager.batch_update_apps(batch_updates)
+```
+
+### Release Setup
+After a build is uploaded: find or create the version, release it by hand, wait for the
+build to process, put it in internal TestFlight and attach it. Nothing here submits for
+review or releases; see the [API reference](docs/API_REFERENCE.md#release-setup-methods-120).
+
+```python
+client = AppStoreConnectAPI(
+    key_id=os.environ["KEY_ID"],
+    issuer_id=os.environ["ISSUER_ID"],
+    private_key=os.environ["PRIVATE_KEY_PEM"],  # no key file, no vendor number needed
+)
+version = client.find_app_store_version("1134998522", "4.0.4")
+if version is None:
+    client.create_app_store_version("1134998522", "4.0.4", release_type="MANUAL")
+    version = client.find_app_store_version("1134998522", "4.0.4")
+elif version["release_type"] != "MANUAL":
+    client.set_release_type(version["version_id"], "MANUAL")
+build = client.wait_for_build("1134998522", "4.0.4", "2", timeout=2400)
+client.attach_build(version["version_id"], build["id"])
 ```
 
 ### Retries and Timeouts
