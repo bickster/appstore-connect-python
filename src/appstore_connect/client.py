@@ -14,7 +14,7 @@ import requests
 from datetime import datetime, timedelta, timezone, date
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Union, Any
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 import gzip
 import io
 import zlib
@@ -30,6 +30,8 @@ from .exceptions import (
     NotFoundError,
     PermissionError,
     ConflictError,
+    BuildProcessingError,
+    BuildWaitTimeout,
 )
 from .utils import validate_app_id
 
@@ -37,6 +39,7 @@ logger = logging.getLogger(__name__)
 
 # Indirection so tests can skip the real waits.
 _sleep = time.sleep
+_monotonic = time.monotonic
 
 # HTTP statuses worth retrying: rate limiting and transient server/gateway errors.
 RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
@@ -1351,6 +1354,202 @@ class AppStoreConnectAPI:
             )
         versions.sort(key=lambda v: _sortable_timestamp(v["created_date"]), reverse=True)
         return versions
+
+    def find_build(
+        self, app_id: str, version_string: str, build_number: str, platform: str = "IOS"
+    ) -> Optional[Dict[str, Any]]:
+        """
+        The build uploaded as ``version_string (build_number)``, or None if not listed.
+
+        Reads ``GET /builds`` filtered by app, marketing version (``preReleaseVersion``),
+        build number and platform, all pages. Unlike ``get_builds``, this path needs a
+        key that may read ``/builds`` itself; a key that may not gets
+        ``PermissionError`` with Apple's detail, never None, so a caller waiting for an
+        upload doesn't wait out a permission problem. A new upload takes a few minutes
+        to be listed.
+
+        Returns:
+            ``get_builds``' dict plus ``"version_string"`` and
+            ``"uses_non_exempt_encryption"``.
+
+        Raises:
+            AppStoreConnectError: More than one build matches exactly.
+            ValidationError: The app ID is not a valid Apple ID.
+        """
+        app_id = validate_app_id(app_id)
+        result = self._get_all_pages(
+            "/builds",
+            params={
+                "filter[app]": app_id,
+                "filter[preReleaseVersion.version]": version_string,
+                "filter[version]": build_number,
+                "filter[preReleaseVersion.platform]": platform,
+                "fields[builds]": (
+                    "version,uploadedDate,processingState,expired,expirationDate,"
+                    "minOsVersion,usesNonExemptEncryption"
+                ),
+                "limit": 200,
+            },
+        )
+        matches = [
+            item
+            for item in result["data"]
+            if (item.get("attributes") or {}).get("version") == build_number
+        ]
+        if len(matches) > 1:
+            raise AppStoreConnectError(
+                f"App Store Connect lists more than one {version_string} ({build_number})"
+            )
+        if not matches:
+            return None
+        attributes = matches[0].get("attributes") or {}
+        return {
+            "id": matches[0].get("id"),
+            "build_number": attributes.get("version"),
+            "version_string": version_string,
+            "uploaded_date": attributes.get("uploadedDate"),
+            "processing_state": attributes.get("processingState"),
+            "expired": attributes.get("expired"),
+            "expiration_date": attributes.get("expirationDate"),
+            "min_os_version": attributes.get("minOsVersion"),
+            "uses_non_exempt_encryption": attributes.get("usesNonExemptEncryption"),
+        }
+
+    def wait_for_build(
+        self,
+        app_id: str,
+        version_string: str,
+        build_number: str,
+        *,
+        timeout: float = 2700.0,
+        interval: float = 60.0,
+        platform: str = "IOS",
+        on_poll: Optional[Callable[[Optional[Dict[str, Any]], float], None]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Poll ``find_build`` until the build is VALID, and return it.
+
+        Not listed yet, or PROCESSING: wait ``interval`` seconds (never past
+        ``timeout``) and poll again. ``on_poll(build_or_none, elapsed_seconds)`` is
+        called after each poll. Any error from ``find_build`` (403 included) is raised
+        at once.
+
+        Raises:
+            BuildProcessingError: The build is FAILED or INVALID, or has expired.
+            BuildWaitTimeout: Not VALID after ``timeout`` seconds; the message says
+                whether it was never listed or still processing.
+        """
+        start = _monotonic()
+        last_state: Optional[str] = None
+        while True:
+            build = self.find_build(app_id, version_string, build_number, platform)
+            elapsed = _monotonic() - start
+            if on_poll is not None:
+                on_poll(build, elapsed)
+            if build is not None:
+                last_state = build.get("processing_state")
+                if build.get("expired"):
+                    raise BuildProcessingError(
+                        f"{version_string} ({build_number}) has expired in App Store Connect"
+                    )
+                if last_state == "VALID":
+                    return build
+                if last_state in ("FAILED", "INVALID"):
+                    raise BuildProcessingError(
+                        f"{version_string} ({build_number}) is {last_state} in App Store Connect"
+                    )
+            remaining = timeout - elapsed
+            if remaining <= 0:
+                where = "never listed" if last_state is None else f"still {last_state}"
+                raise BuildWaitTimeout(
+                    f"{version_string} ({build_number}) is {where} after {elapsed:.0f}s"
+                )
+            _sleep(min(interval, remaining))
+
+    def get_version_build(self, version_id: str) -> Optional[Dict[str, Any]]:
+        """
+        The build attached to an App Store version, or None.
+
+        Reads ``GET /appStoreVersions/{version_id}/build``.
+
+        Returns:
+            ``{"id", "build_number", "processing_state", "uploaded_date"}``.
+        """
+        response = self._make_request(
+            method="GET", endpoint=f"/appStoreVersions/{version_id}/build"
+        )
+        item = (response.json() or {}).get("data")
+        if not item:
+            return None
+        attributes = item.get("attributes") or {}
+        return {
+            "id": item.get("id"),
+            "build_number": attributes.get("version"),
+            "processing_state": attributes.get("processingState"),
+            "uploaded_date": attributes.get("uploadedDate"),
+        }
+
+    def attach_build(self, version_id: str, build_id: str) -> None:
+        """
+        Attach a build to an App Store version.
+
+        Sends ``PATCH /appStoreVersions/{version_id}/relationships/build``; Apple
+        answers 204. Like every write, it is not retried.
+        """
+        self._make_request(
+            method="PATCH",
+            endpoint=f"/appStoreVersions/{version_id}/relationships/build",
+            data={"data": {"type": "builds", "id": build_id}},
+        )
+
+    # TestFlight Methods
+
+    def get_beta_groups(self, app_id: str) -> List[Dict[str, Any]]:
+        """
+        The app's TestFlight beta groups, in Apple's order.
+
+        Reads ``GET /apps/{app_id}/betaGroups``, all pages.
+
+        Returns:
+            ``{"id", "name", "is_internal", "has_access_to_all_builds"}`` per group.
+        """
+        app_id = validate_app_id(app_id)
+        result = self._get_all_pages(
+            f"/apps/{app_id}/betaGroups",
+            params={
+                "fields[betaGroups]": "name,isInternalGroup,hasAccessToAllBuilds",
+                "limit": 200,
+            },
+        )
+        return [
+            {
+                "id": item.get("id"),
+                "name": attributes.get("name"),
+                "is_internal": attributes.get("isInternalGroup"),
+                "has_access_to_all_builds": attributes.get("hasAccessToAllBuilds"),
+            }
+            for item in result["data"]
+            for attributes in [item.get("attributes") or {}]
+        ]
+
+    def get_beta_group_build_ids(self, group_id: str) -> Set[str]:
+        """The ids of every build in a beta group, from its ``relationships/builds``, all pages."""
+        result = self._get_all_pages(
+            f"/betaGroups/{group_id}/relationships/builds", params={"limit": 200}
+        )
+        return {item["id"] for item in result["data"] if item.get("id")}
+
+    def add_build_to_beta_group(self, group_id: str, build_id: str) -> None:
+        """
+        Add a build to a beta group.
+
+        Sends ``POST /betaGroups/{group_id}/relationships/builds``; Apple answers 204.
+        """
+        self._make_request(
+            method="POST",
+            endpoint=f"/betaGroups/{group_id}/relationships/builds",
+            data={"data": [{"type": "builds", "id": build_id}]},
+        )
 
     def update_app_store_version_localization(self, localization_id: str, data: Dict) -> bool:
         """Update App Store version localization (description, keywords, etc.)."""

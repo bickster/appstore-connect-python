@@ -253,3 +253,225 @@ class TestPhasedRelease:
             with pytest.raises(AppStoreConnectError):
                 api.create_phased_release("v")
         assert raw.call_count == 1
+
+
+def build_item(build_id, number, state="VALID", expired=False, encryption=False):
+    return {
+        "type": "builds",
+        "id": build_id,
+        "attributes": {
+            "version": number,
+            "uploadedDate": "2026-12-02T17:14:30-08:00",
+            "processingState": state,
+            "expired": expired,
+            "expirationDate": "2027-03-02T17:14:30-08:00",
+            "minOsVersion": "15.0",
+            "usesNonExemptEncryption": encryption,
+        },
+    }
+
+
+class FakeClock:
+    """A monotonic clock that moves only when the code under test sleeps."""
+
+    def __init__(self):
+        self.now = 1000.0
+        self.sleeps = []
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+@pytest.fixture
+def clock():
+    fake = FakeClock()
+    with patch("appstore_connect.client._monotonic", fake.monotonic), patch(
+        "appstore_connect.client._sleep", fake.sleep
+    ):
+        yield fake
+
+
+class TestFindBuild:
+    def test_find_build_filters_by_version_and_number(self, api):
+        body = {"data": [build_item("b2", "2")]}
+        with patch.object(api, "_make_request", return_value=response(body)) as req:
+            found = api.find_build(APP_ID, "4.0.4", "2")
+        kwargs = req.call_args.kwargs
+        assert kwargs["endpoint"] == "/builds"
+        params = kwargs["params"]
+        assert params["filter[app]"] == APP_ID
+        assert params["filter[preReleaseVersion.version]"] == "4.0.4"
+        assert params["filter[version]"] == "2"
+        assert params["filter[preReleaseVersion.platform]"] == "IOS"
+        assert "usesNonExemptEncryption" in params["fields[builds]"]
+        assert found == {
+            "id": "b2",
+            "build_number": "2",
+            "version_string": "4.0.4",
+            "uploaded_date": "2026-12-02T17:14:30-08:00",
+            "processing_state": "VALID",
+            "expired": False,
+            "expiration_date": "2027-03-02T17:14:30-08:00",
+            "min_os_version": "15.0",
+            "uses_non_exempt_encryption": False,
+        }
+
+    def test_find_build_403_raises_with_detail(self, api):
+        from appstore_connect.exceptions import PermissionError as AscPermissionError
+
+        refused = AscPermissionError(
+            "Insufficient permissions for this operation: "
+            "The API key in use does not allow this request",
+            status_code=403,
+        )
+        with patch.object(api, "_make_request", side_effect=refused):
+            with pytest.raises(AscPermissionError, match="does not allow this request"):
+                api.find_build(APP_ID, "4.0.4", "2")
+
+    def test_find_build_ignores_a_non_exact_number(self, api):
+        with patch.object(
+            api, "_make_request", return_value=response({"data": [build_item("b20", "20")]})
+        ):
+            assert api.find_build(APP_ID, "4.0.4", "2") is None
+
+    def test_two_exact_matches_is_an_error(self, api):
+        body = {"data": [build_item("a", "2"), build_item("b", "2")]}
+        with patch.object(api, "_make_request", return_value=response(body)):
+            with pytest.raises(AppStoreConnectError, match="more than one"):
+                api.find_build(APP_ID, "4.0.4", "2")
+
+
+class TestWaitForBuild:
+    def test_wait_returns_once_valid(self, api, clock):
+        answers = [None, {"processing_state": "PROCESSING", "expired": False}]
+        answers.append({"id": "b2", "processing_state": "VALID", "expired": False})
+        polls = []
+        with patch.object(api, "find_build", side_effect=answers):
+            build = api.wait_for_build(
+                APP_ID, "4.0.4", "2", on_poll=lambda b, elapsed: polls.append((b, elapsed))
+            )
+        assert build["id"] == "b2"
+        assert clock.sleeps == [60.0, 60.0]
+        assert [elapsed for _, elapsed in polls] == [0.0, 60.0, 120.0]
+
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            {"processing_state": "FAILED", "expired": False},
+            {"processing_state": "INVALID", "expired": False},
+            {"processing_state": "VALID", "expired": True},
+        ],
+    )
+    def test_wait_stops_on_failed_or_expired(self, api, clock, answer):
+        from appstore_connect.exceptions import BuildProcessingError
+
+        with patch.object(api, "find_build", return_value=answer) as find:
+            with pytest.raises(BuildProcessingError):
+                api.wait_for_build(APP_ID, "4.0.4", "2")
+        assert find.call_count == 1
+        assert clock.sleeps == []
+
+    def test_wait_times_out_with_never_listed(self, api, clock):
+        from appstore_connect.exceptions import BuildWaitTimeout
+
+        with patch.object(api, "find_build", return_value=None) as find:
+            with pytest.raises(BuildWaitTimeout, match="never listed"):
+                api.wait_for_build(APP_ID, "4.0.4", "2", timeout=150.0, interval=60.0)
+        # Polls at 0, 60, 120 and 150: the last sleep is cut to the time left.
+        assert clock.sleeps == [60.0, 60.0, 30.0]
+        assert find.call_count == 4
+
+    def test_wait_times_out_with_still_processing(self, api, clock):
+        from appstore_connect.exceptions import BuildWaitTimeout
+
+        processing = {"processing_state": "PROCESSING", "expired": False}
+        with patch.object(api, "find_build", return_value=processing):
+            with pytest.raises(BuildWaitTimeout, match="still PROCESSING"):
+                api.wait_for_build(APP_ID, "4.0.4", "2", timeout=60.0, interval=60.0)
+
+    def test_wait_does_not_swallow_permission_error(self, api, clock):
+        from appstore_connect.exceptions import PermissionError as AscPermissionError
+
+        with patch.object(api, "find_build", side_effect=AscPermissionError("refused")):
+            with pytest.raises(AscPermissionError):
+                api.wait_for_build(APP_ID, "4.0.4", "2")
+        assert clock.sleeps == []
+
+
+class TestAttachBuild:
+    def test_attach_sends_the_relationship_patch(self, api):
+        with patch.object(api, "_make_request", return_value=response(None, 204)) as req:
+            assert api.attach_build("v", "b2") is None
+        kwargs = req.call_args.kwargs
+        assert kwargs["method"] == "PATCH"
+        assert kwargs["endpoint"] == "/appStoreVersions/v/relationships/build"
+        assert kwargs["data"] == {"data": {"type": "builds", "id": "b2"}}
+
+    def test_attach_is_not_retried_on_500(self, api):
+        with patch("requests.request", return_value=response({"errors": []}, 500)) as raw:
+            with pytest.raises(AppStoreConnectError):
+                api.attach_build("v", "b2")
+        assert raw.call_count == 1
+
+    def test_no_build_attached_is_none(self, api):
+        with patch.object(api, "_make_request", return_value=response({"data": None})) as req:
+            assert api.get_version_build("v") is None
+        assert req.call_args.kwargs["endpoint"] == "/appStoreVersions/v/build"
+
+    def test_attached_build_fields(self, api):
+        with patch.object(
+            api, "_make_request", return_value=response({"data": build_item("b2", "2")})
+        ):
+            assert api.get_version_build("v") == {
+                "id": "b2",
+                "build_number": "2",
+                "processing_state": "VALID",
+                "uploaded_date": "2026-12-02T17:14:30-08:00",
+            }
+
+
+class TestBetaGroups:
+    def test_groups_are_flattened(self, api):
+        body = {
+            "data": [
+                {
+                    "type": "betaGroups",
+                    "id": "g1",
+                    "attributes": {
+                        "name": "Internal",
+                        "isInternalGroup": True,
+                        "hasAccessToAllBuilds": False,
+                    },
+                }
+            ]
+        }
+        with patch.object(api, "_make_request", return_value=response(body)) as req:
+            groups = api.get_beta_groups(APP_ID)
+        assert groups == [
+            {"id": "g1", "name": "Internal", "is_internal": True, "has_access_to_all_builds": False}
+        ]
+        assert req.call_args.kwargs["endpoint"] == f"/apps/{APP_ID}/betaGroups"
+
+    def test_group_build_ids_follow_pages(self, api):
+        first = response(
+            {
+                "data": [{"type": "builds", "id": "b1"}, {"type": "builds", "id": "b2"}],
+                "links": {"next": f"{BASE}/betaGroups/g1/relationships/builds?cursor=2"},
+            }
+        )
+        second = response({"data": [{"type": "builds", "id": "b3"}]})
+        with patch.object(api, "_make_request", side_effect=[first, second]) as req:
+            assert api.get_beta_group_build_ids("g1") == {"b1", "b2", "b3"}
+        assert req.call_args_list[0].kwargs["endpoint"] == "/betaGroups/g1/relationships/builds"
+
+    def test_add_build_posts_the_linkage(self, api):
+        with patch.object(api, "_make_request", return_value=response(None, 204)) as req:
+            assert api.add_build_to_beta_group("g1", "b2") is None
+        kwargs = req.call_args.kwargs
+        assert kwargs["method"] == "POST"
+        assert kwargs["endpoint"] == "/betaGroups/g1/relationships/builds"
+        assert kwargs["data"] == {"data": [{"type": "builds", "id": "b2"}]}
