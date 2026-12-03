@@ -7,6 +7,7 @@ metadata management operations.
 """
 
 import jwt
+import re
 import time
 import random
 import requests
@@ -84,18 +85,44 @@ def _parse_retry_after(value: Any) -> Optional[float]:
     return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
 
 
+# Date, time to the second, optional fraction, optional offset (Z, +HH:MM or +HHMM).
+_ISO_TIMESTAMP = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?$"
+)
+
+# Every links.next is expected on Apple's API host; the bearer token goes with it.
+_API_ORIGIN = "https://api.appstoreconnect.apple.com/"
+
+# appStoreState values in which Apple accepts edits to a version's metadata.
+EDITABLE_APP_STORE_STATES = frozenset(
+    {"PREPARE_FOR_SUBMISSION", "DEVELOPER_REJECTED", "REJECTED", "METADATA_REJECTED"}
+)
+
+
 def _sortable_timestamp(value: Optional[str]) -> float:
     """
     Seconds since the epoch for an App Store Connect timestamp, for sorting.
 
     Apple sends ISO 8601 with an offset (``2026-11-10T14:02:11-08:00``), so strings
-    from different offsets do not sort by plain comparison. A missing or unparseable
-    value sorts last (oldest).
+    from different offsets do not sort by plain comparison. The value is normalised
+    first (fractions to six digits, ``Z`` and ``+HHMM`` to ``+HH:MM``), because
+    ``datetime.fromisoformat`` before Python 3.11 accepts only that form. A missing or
+    unparseable value sorts last (oldest).
     """
     if not value:
         return float("-inf")
+    match = _ISO_TIMESTAMP.match(value.strip())
+    if not match:
+        return float("-inf")
+    base, fraction, offset = match.groups()
+    if fraction:
+        base += "." + fraction[:6].ljust(6, "0")
+    if offset == "Z":
+        offset = "+00:00"
+    elif offset and ":" not in offset:
+        offset = f"{offset[:3]}:{offset[3:]}"
     try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(base + (offset or ""))
     except ValueError:
         return float("-inf")
     if parsed.tzinfo is None:
@@ -797,17 +824,21 @@ class AppStoreConnectAPI:
 
     def get_app_store_versions(self, app_id: str) -> Optional[Dict]:
         """
-        Get the App Store versions for an app (first page, Apple's default size).
+        Get every App Store version of an app, newest first.
 
-        Reads ``GET /apps/{app_id}/appStoreVersions``. Apple does not allow listing
-        ``/appStoreVersions`` itself (it answers 403 "does not allow 'GET_COLLECTION'"),
-        which is what this method called in 1.1.0 and earlier.
+        Reads ``GET /apps/{app_id}/appStoreVersions``, all pages, and sorts by
+        ``createdDate`` so ``data[0]`` is the newest version. Apple does not allow
+        listing ``/appStoreVersions`` itself (it answers 403 "does not allow
+        'GET_COLLECTION'"), which is what this method called in 1.1.0 and earlier.
+
+        Returns ``{"data": [...], "included": [...]}`` across all pages, or ``None``
+        when the first page is not a 200.
         """
         import logging
 
         logger = logging.getLogger(__name__)
 
-        params = {"include": "appStoreVersionLocalizations"}
+        params: Dict[str, Any] = {"include": "appStoreVersionLocalizations", "limit": 200}
         logger.info(f"get_app_store_versions: Getting versions for app_id={app_id}")
         logger.info(f"get_app_store_versions: Request params={params}")
 
@@ -828,9 +859,14 @@ class AppStoreConnectAPI:
             )
             raise
 
-        if response.status_code == 200:
-            return response.json()  # type: ignore[no-any-return]
-        return None
+        if response.status_code != 200:
+            return None
+        result = self._follow_pages(response)
+        result["data"].sort(
+            key=lambda v: _sortable_timestamp((v.get("attributes") or {}).get("createdDate")),
+            reverse=True,
+        )
+        return result
 
     def get_app_store_version_localizations(self, version_id: str) -> Optional[Dict]:
         """Get localizations for an App Store version."""
@@ -853,9 +889,20 @@ class AppStoreConnectAPI:
         Returns ``{"data": [...], "included": [...]}`` across every page. Any
         non-2xx raises, as ``_make_request`` does.
         """
+        response = self._make_request(method="GET", endpoint=endpoint, params=params)
+        return self._follow_pages(response)
+
+    def _follow_pages(self, response: requests.Response) -> Dict[str, List[Dict[str, Any]]]:
+        """
+        Collect ``data`` and ``included`` from ``response`` and every ``links.next`` page.
+
+        Raises ``AppStoreConnectError`` if a next link leaves Apple's API host (the
+        bearer token would go with it) or repeats one already followed (it would
+        never end).
+        """
         data: List[Dict[str, Any]] = []
         included: List[Dict[str, Any]] = []
-        response = self._make_request(method="GET", endpoint=endpoint, params=params)
+        followed = set()
         while True:
             body = response.json()
             data.extend(body.get("data") or [])
@@ -863,6 +910,13 @@ class AppStoreConnectAPI:
             next_url = (body.get("links") or {}).get("next")
             if not next_url:
                 return {"data": data, "included": included}
+            if not str(next_url).startswith(_API_ORIGIN):
+                raise AppStoreConnectError(
+                    f"Refusing a next page outside {_API_ORIGIN}: {next_url}"
+                )
+            if next_url in followed:
+                raise AppStoreConnectError(f"App Store Connect repeated a next page: {next_url}")
+            followed.add(next_url)
             # The next link carries every query parameter, the cursor included.
             response = self._make_request(method="GET", url=next_url)
 
@@ -1117,22 +1171,24 @@ class AppStoreConnectAPI:
 
         raise NotFoundError(f"Localization {locale} not found for app {app_id}")
 
-    def get_editable_version(self, app_id: str) -> Optional[Dict]:
-        """Get the first editable version for an app (not in READY_FOR_SALE state)."""
+    def get_editable_version(self, app_id: str, platform: str = "IOS") -> Optional[Dict]:
+        """
+        Get the newest version of ``platform`` whose metadata Apple lets you edit.
+
+        Editable means ``appStoreState`` in ``EDITABLE_APP_STORE_STATES``
+        (PREPARE_FOR_SUBMISSION, DEVELOPER_REJECTED, REJECTED, METADATA_REJECTED).
+        Versions waiting for or in review are not editable. A version whose
+        ``platform`` attribute is missing is treated as matching.
+        """
         versions = self.get_app_store_versions(app_id)
         if not versions or "data" not in versions:
             return None
 
-        # Find the first editable version
         for version in versions["data"]:
-            state = version["attributes"]["appStoreState"]
-            if state in [
-                "PREPARE_FOR_SUBMISSION",
-                "WAITING_FOR_REVIEW",
-                "IN_REVIEW",
-                "DEVELOPER_REJECTED",
-                "REJECTED",
-            ]:
+            attributes = version["attributes"]
+            if attributes.get("platform", platform) != platform:
+                continue
+            if attributes.get("appStoreState") in EDITABLE_APP_STORE_STATES:
                 return version  # type: ignore[no-any-return]
 
         return None

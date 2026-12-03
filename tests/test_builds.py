@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from appstore_connect.client import AppStoreConnectAPI, _sortable_timestamp
-from appstore_connect.exceptions import PermissionError, ValidationError
+from appstore_connect.exceptions import AppStoreConnectError, PermissionError, ValidationError
 
 APP_ID = "6760951765"
 BASE = "https://api.appstoreconnect.apple.com/v1"
@@ -345,3 +345,37 @@ class TestReleaseDate:
         )
         assert versions["1.0"]["build_number"] == "7"
         assert versions["1.0"]["release_date"] == "2026-01-03T00:00:00Z"
+
+
+class TestGetAllPagesGuards:
+    def test_a_repeated_next_link_stops_with_an_error(self, api):
+        loop = f"{BASE}/apps/{APP_ID}/builds?cursor=abc"
+        page = response({"data": [build("a", "1", None)], "links": {"next": loop}})
+        with patch.object(api, "_make_request", return_value=page) as req:
+            with pytest.raises(AppStoreConnectError, match="repeated"):
+                api.get_builds(APP_ID)
+        # The first page, then the next link once; the repeat is refused, not fetched.
+        assert req.call_count == 2
+
+    def test_a_next_link_to_another_host_is_refused(self, api):
+        page = response({"data": [], "links": {"next": "https://example.com/v1/builds?cursor=x"}})
+        with patch.object(api, "_make_request", return_value=page) as req:
+            with pytest.raises(AppStoreConnectError, match="api.appstoreconnect.apple.com"):
+                api.get_builds(APP_ID)
+        assert req.call_count == 1
+
+
+class TestSortableTimestampFormats:
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "2026-12-02T17:14:30.12-08:00",
+            "2026-12-02T17:14:30.1234567-08:00",
+            "2026-12-02T17:14:30-0800",
+            "2026-12-03T01:14:30.120Z",
+        ],
+    )
+    def test_other_iso_forms_still_sort_by_instant(self, value):
+        assert _sortable_timestamp(value) == pytest.approx(
+            _sortable_timestamp("2026-12-03T01:14:30+00:00"), abs=1
+        )

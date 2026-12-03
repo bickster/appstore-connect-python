@@ -23,9 +23,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - `get_app_store_versions()` called `GET /appStoreVersions?filter[app]=...`, which Apple
   refuses for every key (403 "does not allow 'GET_COLLECTION'"), so it always raised
-  `PermissionError`. It now reads `GET /apps/{id}/appStoreVersions`. This also fixes
-  `get_editable_version()` and the metadata updates that rely on it (description,
-  keywords, promotional text).
+  `PermissionError`. It now reads `GET /apps/{id}/appStoreVersions`, follows every page
+  and returns the versions newest first (`createdDate`), since callers such as
+  `get_current_metadata()` take `data[0]` as the latest version. The result is
+  `{"data": [...], "included": [...]}`; Apple's `links` and `meta` are no longer passed
+  through.
+- `get_editable_version(app_id, platform="IOS")` now picks only a version of the given
+  platform in a state Apple lets you edit: PREPARE_FOR_SUBMISSION, DEVELOPER_REJECTED,
+  REJECTED or METADATA_REJECTED (`EDITABLE_APP_STORE_STATES`). It used to count
+  WAITING_FOR_REVIEW and IN_REVIEW, which Apple refuses to edit, and to ignore the
+  platform. The description, keyword and promotional-text updates that use it follow.
+
+### Changed
+- Paged reads stop with `AppStoreConnectError` if Apple's `links.next` leaves
+  `https://api.appstoreconnect.apple.com/` (the bearer token would go with it) or repeats
+  a page already followed.
+- Timestamps are compared as instants whatever their fraction length or offset form
+  (`Z`, `+HH:MM`, `+HHMM`), on every supported Python version.
 
 ## [1.1.0] - 2026-11-28
 
