@@ -25,6 +25,12 @@ release, phased release, attaching the build, internal TestFlight) is done by ha
 package rather than a third-party tool (Chris's choice), so the package needs the endpoints. Submitting for review and
 releasing stay manual, so this plan adds no method that submits or releases a version.
 
+Chris's answers (December 2) confirm the scope: the MyFitnessSync setup automates every step above ("Do everything you
+listed before"), so every method in Tasks 3 to 7 is used. The app has one internal TestFlight group, which the caller picks
+from `get_beta_groups` by `is_internal`, so no lookup by name is added. The key's role is still unknown ("Tell me if you
+need a different key"): Task 9's read-only live check shows which reads the key allows, and a 403 there is reported to Chris
+as a key-role finding.
+
 ## Decisions
 
 1. **Build on PR #3.** The implementation branch starts from `claude/builds-endpoint` (or from `main` once #3 is merged) and
@@ -447,8 +453,8 @@ def test_a_report_without_pandas_names_the_extra():
 - [ ] **Step 2: Run the full check set** (Global Constraints). Expected: all clean, coverage at or above 80%.
 - [ ] **Step 3: Read-only live check (Chris's key, on the Mac).** Run `python examples/release_setup_readonly.py --app-id
   1134998522 --version 4.0.4 --build 2` with the MyFitnessSync key. Expected: version 4.0.4 found with its state; build 2
-  VALID; the beta groups listed. Record what ran in the PR. A 403 on any read is a finding about the key's role, reported
-  as such, not a test failure. No write runs live in this plan: writes are proven by the unit tests, then by the
+  VALID; exactly one internal beta group listed. Record what ran in the PR. A 403 on any read is a finding about the key's
+  role, reported to Chris as such ("the setup needs a different key"), not a test failure. No write runs live in this plan: writes are proven by the unit tests, then by the
   MyFitnessSync setup's own dry run and first supervised apply.
 - [ ] **Step 4: Commit, push, open the PR** against `main` (or against `claude/builds-endpoint` while #3 is open, saying
   so), titled "Release setup: versions, phased release, builds, beta groups; optional pandas import". The PR lists the
