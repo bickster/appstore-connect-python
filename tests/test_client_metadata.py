@@ -215,12 +215,31 @@ class TestAppStoreVersionMethods:
             with patch.object(api_client, "_generate_token", return_value="token"):
                 result = api_client.get_app_store_versions("123456")
 
-                assert result == versions_data
+                assert result["data"] == versions_data["data"]
 
                 # Check request params
                 call_args = api_client._make_request.call_args
-                assert call_args[1]["params"]["filter[app]"] == "123456"
+                # Apple refuses to list /appStoreVersions itself; the app's own
+                # collection is the one that works.
+                assert call_args[1]["endpoint"] == "/apps/123456/appStoreVersions"
+                assert "filter[app]" not in call_args[1]["params"]
                 assert call_args[1]["params"]["include"] == "appStoreVersionLocalizations"
+
+    def test_get_app_store_versions_reads_every_page_newest_first(self, api_client):
+        BASE = "https://api.appstoreconnect.apple.com/v1"
+        """Callers take data[0] as the latest version, so every page is read and sorted."""
+        first = Mock(status_code=200)
+        first.json.return_value = {
+            "data": [{"id": "old", "attributes": {"createdDate": "2016-05-01T10:00:00-07:00"}}],
+            "links": {"next": f"{BASE}/apps/123456/appStoreVersions?cursor=2"},
+        }
+        second = Mock(status_code=200)
+        second.json.return_value = {
+            "data": [{"id": "new", "attributes": {"createdDate": "2026-12-01T10:00:00-08:00"}}]
+        }
+        with patch.object(api_client, "_make_request", side_effect=[first, second]):
+            result = api_client.get_app_store_versions("123456")
+        assert [v["id"] for v in result["data"]] == ["new", "old"]
 
     def test_get_app_store_version_localizations(self, api_client, mock_success_response):
         """Test getting version localizations."""
@@ -434,10 +453,9 @@ class TestEditableVersionMethods:
         """Test recognizing all editable states."""
         editable_states = [
             "PREPARE_FOR_SUBMISSION",
-            "WAITING_FOR_REVIEW",
-            "IN_REVIEW",
             "DEVELOPER_REJECTED",
             "REJECTED",
+            "METADATA_REJECTED",
         ]
 
         for state in editable_states:
@@ -453,6 +471,37 @@ class TestEditableVersionMethods:
 
                     assert result is not None
                     assert result["attributes"]["appStoreState"] == state
+
+    def test_get_editable_version_skips_versions_in_review(self, api_client):
+        """Apple refuses most edits while a version waits for or is in review."""
+        for state in ["WAITING_FOR_REVIEW", "IN_REVIEW", "PENDING_DEVELOPER_RELEASE"]:
+            versions_response = Mock()
+            versions_response.status_code = 200
+            versions_response.json.return_value = {
+                "data": [{"id": "v", "attributes": {"appStoreState": state, "platform": "IOS"}}]
+            }
+            with patch.object(api_client, "_make_request", return_value=versions_response):
+                assert api_client.get_editable_version("123456") is None
+
+    def test_get_editable_version_matches_the_platform(self, api_client):
+        """An editable macOS version is not the iOS version to edit."""
+        versions_response = Mock()
+        versions_response.status_code = 200
+        versions_response.json.return_value = {
+            "data": [
+                {
+                    "id": "mac",
+                    "attributes": {"appStoreState": "PREPARE_FOR_SUBMISSION", "platform": "MAC_OS"},
+                },
+                {
+                    "id": "ios",
+                    "attributes": {"appStoreState": "PREPARE_FOR_SUBMISSION", "platform": "IOS"},
+                },
+            ]
+        }
+        with patch.object(api_client, "_make_request", return_value=versions_response):
+            assert api_client.get_editable_version("123456")["id"] == "ios"
+            assert api_client.get_editable_version("123456", platform="MAC_OS")["id"] == "mac"
 
     def test_update_app_description(self, api_client):
         """Test updating app description."""

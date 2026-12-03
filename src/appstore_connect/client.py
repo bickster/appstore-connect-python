@@ -7,13 +7,14 @@ metadata management operations.
 """
 
 import jwt
+import re
 import time
 import random
 import requests
 from datetime import datetime, timedelta, timezone, date
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Union, Any
+from typing import Dict, List, Optional, Tuple, Union, Any
 import gzip
 import io
 import zlib
@@ -29,6 +30,7 @@ from .exceptions import (
     NotFoundError,
     PermissionError,
 )
+from .utils import validate_app_id
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +83,83 @@ def _parse_retry_after(value: Any) -> Optional[float]:
     if when.tzinfo is None:
         when = when.replace(tzinfo=timezone.utc)
     return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
+
+
+# Date, time to the second, optional fraction, optional offset (Z, +HH:MM or +HHMM).
+_ISO_TIMESTAMP = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?$"
+)
+
+# Every links.next is expected on Apple's API host; the bearer token goes with it.
+_API_ORIGIN = "https://api.appstoreconnect.apple.com/"
+
+# appStoreState values in which Apple accepts edits to a version's metadata.
+EDITABLE_APP_STORE_STATES = frozenset(
+    {"PREPARE_FOR_SUBMISSION", "DEVELOPER_REJECTED", "REJECTED", "METADATA_REJECTED"}
+)
+
+
+def _sortable_timestamp(value: Optional[str]) -> float:
+    """
+    Seconds since the epoch for an App Store Connect timestamp, for sorting.
+
+    Apple sends ISO 8601 with an offset (``2026-11-10T14:02:11-08:00``), so strings
+    from different offsets do not sort by plain comparison. The value is normalised
+    first (fractions to six digits, ``Z`` and ``+HHMM`` to ``+HH:MM``), because
+    ``datetime.fromisoformat`` before Python 3.11 accepts only that form. A missing or
+    unparseable value sorts last (oldest).
+    """
+    if not value:
+        return float("-inf")
+    match = _ISO_TIMESTAMP.match(value.strip())
+    if not match:
+        return float("-inf")
+    base, fraction, offset = match.groups()
+    if fraction:
+        base += "." + fraction[:6].ljust(6, "0")
+    if offset == "Z":
+        offset = "+00:00"
+    elif offset and ":" not in offset:
+        offset = f"{offset[:3]}:{offset[3:]}"
+    try:
+        parsed = datetime.fromisoformat(base + (offset or ""))
+    except ValueError:
+        return float("-inf")
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+# appStoreState values of a version that has been on the App Store.
+RELEASED_APP_STORE_STATES = frozenset(
+    {
+        "READY_FOR_SALE",
+        "REPLACED_WITH_NEW_VERSION",
+        "REMOVED_FROM_SALE",
+        "DEVELOPER_REMOVED_FROM_SALE",
+    }
+)
+
+
+def _version_release_date(
+    attributes: Dict[str, Any], phased_release: Dict[str, Any]
+) -> Tuple[Optional[str], Optional[str]]:
+    """
+    ``(release_date, source)`` for an App Store version, or ``(None, None)``.
+
+    The phased release start is when the version went out. Without one, a released
+    SCHEDULED version's ``earliestReleaseDate`` is the best available (the release
+    can be later if approval came after it).
+    """
+    if phased_release.get("startDate"):
+        return phased_release["startDate"], "phased_release"
+    if (
+        attributes.get("releaseType") == "SCHEDULED"
+        and attributes.get("earliestReleaseDate")
+        and attributes.get("appStoreState") in RELEASED_APP_STORE_STATES
+    ):
+        return attributes["earliestReleaseDate"], "scheduled"
+    return None, None
 
 
 class AppStoreConnectAPI:
@@ -744,18 +823,30 @@ class AppStoreConnectAPI:
         return None
 
     def get_app_store_versions(self, app_id: str) -> Optional[Dict]:
-        """Get all App Store versions for an app."""
+        """
+        Get every App Store version of an app, newest first.
+
+        Reads ``GET /apps/{app_id}/appStoreVersions``, all pages, and sorts by
+        ``createdDate`` so ``data[0]`` is the newest version. Apple does not allow
+        listing ``/appStoreVersions`` itself (it answers 403 "does not allow
+        'GET_COLLECTION'"), which is what this method called in 1.1.0 and earlier.
+
+        Returns ``{"data": [...], "included": [...]}`` across all pages, or ``None``
+        when the first page is not a 200.
+        """
         import logging
 
         logger = logging.getLogger(__name__)
 
-        params = {"filter[app]": app_id, "include": "appStoreVersionLocalizations"}
+        params: Dict[str, Any] = {"include": "appStoreVersionLocalizations", "limit": 200}
         logger.info(f"get_app_store_versions: Getting versions for app_id={app_id}")
         logger.info(f"get_app_store_versions: Request params={params}")
 
         try:
             logger.info("get_app_store_versions: About to call _make_request")
-            response = self._make_request(method="GET", endpoint="/appStoreVersions", params=params)
+            response = self._make_request(
+                method="GET", endpoint=f"/apps/{app_id}/appStoreVersions", params=params
+            )
             logger.info(
                 f"get_app_store_versions: Received response " f"status={response.status_code}"
             )
@@ -768,9 +859,14 @@ class AppStoreConnectAPI:
             )
             raise
 
-        if response.status_code == 200:
-            return response.json()  # type: ignore[no-any-return]
-        return None
+        if response.status_code != 200:
+            return None
+        result = self._follow_pages(response)
+        result["data"].sort(
+            key=lambda v: _sortable_timestamp((v.get("attributes") or {}).get("createdDate")),
+            reverse=True,
+        )
+        return result
 
     def get_app_store_version_localizations(self, version_id: str) -> Optional[Dict]:
         """Get localizations for an App Store version."""
@@ -781,6 +877,206 @@ class AppStoreConnectAPI:
         if response.status_code == 200:
             return response.json()  # type: ignore[no-any-return]
         return None
+
+    # Build Methods
+
+    def _get_all_pages(
+        self, endpoint: str, params: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        """
+        GET a collection and follow ``links.next`` until the last page.
+
+        Returns ``{"data": [...], "included": [...]}`` across every page. Any
+        non-2xx raises, as ``_make_request`` does.
+        """
+        response = self._make_request(method="GET", endpoint=endpoint, params=params)
+        return self._follow_pages(response)
+
+    def _follow_pages(self, response: requests.Response) -> Dict[str, List[Dict[str, Any]]]:
+        """
+        Collect ``data`` and ``included`` from ``response`` and every ``links.next`` page.
+
+        Raises ``AppStoreConnectError`` if a next link leaves Apple's API host (the
+        bearer token would go with it) or repeats one already followed (it would
+        never end).
+        """
+        data: List[Dict[str, Any]] = []
+        included: List[Dict[str, Any]] = []
+        followed = set()
+        while True:
+            body = response.json()
+            data.extend(body.get("data") or [])
+            included.extend(body.get("included") or [])
+            next_url = (body.get("links") or {}).get("next")
+            if not next_url:
+                return {"data": data, "included": included}
+            if not str(next_url).startswith(_API_ORIGIN):
+                raise AppStoreConnectError(
+                    f"Refusing a next page outside {_API_ORIGIN}: {next_url}"
+                )
+            if next_url in followed:
+                raise AppStoreConnectError(f"App Store Connect repeated a next page: {next_url}")
+            followed.add(next_url)
+            # The next link carries every query parameter, the cursor included.
+            response = self._make_request(method="GET", url=next_url)
+
+    def get_builds(self, app_id: str) -> List[Dict[str, Any]]:
+        """
+        Every build uploaded for an app, newest upload first.
+
+        Reads ``GET /apps/{app_id}/builds``, all pages. This endpoint is open to
+        API keys that cannot read ``/builds`` itself, but it takes no ``include``
+        or ``sort``: it cannot say which marketing version (``1.3.3``) a build
+        belongs to. For the build behind each App Store version, use
+        ``get_app_store_version_builds``.
+
+        Args:
+            app_id: The app's Apple ID (e.g. ``"6760951765"``).
+
+        Returns:
+            One dict per build::
+
+                {
+                    "id": "87be834a-...",
+                    "build_number": "10",        # CFBundleVersion
+                    "uploaded_date": "2026-11-10T14:02:11-08:00",
+                    "processing_state": "VALID", # PROCESSING, FAILED, INVALID, VALID
+                    "expired": False,
+                    "expiration_date": "2027-02-08T14:02:11-08:00",
+                    "min_os_version": "17.0",
+                }
+
+        Raises:
+            PermissionError: The API key cannot read this app's builds.
+            NotFoundError: No app with this ID.
+            AppStoreConnectError: Any other failure.
+        """
+        app_id = validate_app_id(app_id)
+        result = self._get_all_pages(
+            f"/apps/{app_id}/builds",
+            params={
+                "limit": 200,
+                "fields[builds]": (
+                    "version,uploadedDate,processingState,expired,expirationDate,minOsVersion"
+                ),
+            },
+        )
+        builds = [
+            {
+                "id": item.get("id"),
+                "build_number": attributes.get("version"),
+                "uploaded_date": attributes.get("uploadedDate"),
+                "processing_state": attributes.get("processingState"),
+                "expired": attributes.get("expired"),
+                "expiration_date": attributes.get("expirationDate"),
+                "min_os_version": attributes.get("minOsVersion"),
+            }
+            for item in result["data"]
+            for attributes in [item.get("attributes") or {}]
+        ]
+        builds.sort(key=lambda b: _sortable_timestamp(b["uploaded_date"]), reverse=True)
+        return builds
+
+    def get_app_store_version_builds(self, app_id: str) -> List[Dict[str, Any]]:
+        """
+        Each App Store version of an app, its build and its release date, newest first.
+
+        Reads ``GET /apps/{app_id}/appStoreVersions?include=build,
+        appStoreVersionPhasedRelease``, all pages. The build is the one that shipped
+        (or will ship) under each version string, e.g. ``1.3.3`` -> build ``10``.
+
+        Release date: Apple's API has no "released on" field for a version, so
+        ``release_date`` is taken from the first of these that exists, and
+        ``release_date_source`` says which:
+
+        - ``"phased_release"``: the phased release's ``startDate``, when the version
+          went out. This matches the App Store's own release date.
+        - ``"scheduled"``: for a released version with ``releaseType`` SCHEDULED, its
+          ``earliestReleaseDate``. If review finished after that time, the version
+          went out on approval, so the real date can be later.
+
+        Otherwise both are ``None``. A version released on approval or by hand with
+        no phased release has no date this endpoint can give.
+
+        Args:
+            app_id: The app's Apple ID.
+
+        Returns:
+            One dict per App Store version::
+
+                {
+                    "version_id": "...",
+                    "version_string": "1.3.3",
+                    "platform": "IOS",
+                    "app_store_state": "READY_FOR_SALE",
+                    "created_date": "2026-11-07T09:12:00-08:00",
+                    "build_id": "...",            # None while no build is attached
+                    "build_number": "10",
+                    "build_uploaded_date": "2026-11-10T14:02:11-08:00",
+                    "release_type": "SCHEDULED",  # MANUAL, AFTER_APPROVAL, SCHEDULED
+                    "earliest_release_date": "2026-11-19T16:00:00-08:00",
+                    "phased_release_state": "COMPLETE",  # None without one
+                    "phased_release_start_date": "2026-11-20T00:01:51Z",
+                    "release_date": "2026-11-20T00:01:51Z",
+                    "release_date_source": "phased_release",
+                }
+
+        Raises:
+            PermissionError: The API key cannot read this app's versions.
+            NotFoundError: No app with this ID.
+            AppStoreConnectError: Any other failure.
+        """
+        app_id = validate_app_id(app_id)
+        result = self._get_all_pages(
+            f"/apps/{app_id}/appStoreVersions",
+            params={
+                "limit": 200,
+                "include": "build,appStoreVersionPhasedRelease",
+                "fields[appStoreVersions]": (
+                    "versionString,platform,appStoreState,createdDate,releaseType,"
+                    "earliestReleaseDate,build,appStoreVersionPhasedRelease"
+                ),
+                "fields[builds]": "version,uploadedDate",
+                "fields[appStoreVersionPhasedReleases]": "phasedReleaseState,startDate",
+            },
+        )
+        included = {
+            (item.get("type"), item.get("id")): item.get("attributes") or {}
+            for item in result["included"]
+        }
+
+        def related(item: Dict[str, Any], name: str) -> Tuple[Optional[str], Dict[str, Any]]:
+            ref = ((item.get("relationships") or {}).get(name) or {}).get("data")
+            if not ref:
+                return None, {}
+            return ref.get("id"), included.get((ref.get("type"), ref.get("id")), {})
+
+        versions = []
+        for item in result["data"]:
+            attributes = item.get("attributes") or {}
+            build_id, build = related(item, "build")
+            _, phased = related(item, "appStoreVersionPhasedRelease")
+            release_date, release_date_source = _version_release_date(attributes, phased)
+            versions.append(
+                {
+                    "version_id": item.get("id"),
+                    "version_string": attributes.get("versionString"),
+                    "platform": attributes.get("platform"),
+                    "app_store_state": attributes.get("appStoreState"),
+                    "created_date": attributes.get("createdDate"),
+                    "build_id": build_id,
+                    "build_number": build.get("version"),
+                    "build_uploaded_date": build.get("uploadedDate"),
+                    "release_type": attributes.get("releaseType"),
+                    "earliest_release_date": attributes.get("earliestReleaseDate"),
+                    "phased_release_state": phased.get("phasedReleaseState"),
+                    "phased_release_start_date": phased.get("startDate"),
+                    "release_date": release_date,
+                    "release_date_source": release_date_source,
+                }
+            )
+        versions.sort(key=lambda v: _sortable_timestamp(v["created_date"]), reverse=True)
+        return versions
 
     def update_app_store_version_localization(self, localization_id: str, data: Dict) -> bool:
         """Update App Store version localization (description, keywords, etc.)."""
@@ -875,22 +1171,24 @@ class AppStoreConnectAPI:
 
         raise NotFoundError(f"Localization {locale} not found for app {app_id}")
 
-    def get_editable_version(self, app_id: str) -> Optional[Dict]:
-        """Get the first editable version for an app (not in READY_FOR_SALE state)."""
+    def get_editable_version(self, app_id: str, platform: str = "IOS") -> Optional[Dict]:
+        """
+        Get the newest version of ``platform`` whose metadata Apple lets you edit.
+
+        Editable means ``appStoreState`` in ``EDITABLE_APP_STORE_STATES``
+        (PREPARE_FOR_SUBMISSION, DEVELOPER_REJECTED, REJECTED, METADATA_REJECTED).
+        Versions waiting for or in review are not editable. A version whose
+        ``platform`` attribute is missing is treated as matching.
+        """
         versions = self.get_app_store_versions(app_id)
         if not versions or "data" not in versions:
             return None
 
-        # Find the first editable version
         for version in versions["data"]:
-            state = version["attributes"]["appStoreState"]
-            if state in [
-                "PREPARE_FOR_SUBMISSION",
-                "WAITING_FOR_REVIEW",
-                "IN_REVIEW",
-                "DEVELOPER_REJECTED",
-                "REJECTED",
-            ]:
+            attributes = version["attributes"]
+            if attributes.get("platform", platform) != platform:
+                continue
+            if attributes.get("appStoreState") in EDITABLE_APP_STORE_STATES:
                 return version  # type: ignore[no-any-return]
 
         return None

@@ -5,6 +5,42 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- `get_builds(app_id)`: every build uploaded for an app (build number, upload date,
+  processing state, expiry), newest upload first, from `GET /apps/{id}/builds` with all
+  pages followed. It works with API keys that are refused `GET /builds`.
+- `get_app_store_version_builds(app_id)`: each App Store version with the build attached
+  to it (e.g. `1.3.3` -> build `10`) and its release date, newest first, from
+  `GET /apps/{id}/appStoreVersions?include=build,appStoreVersionPhasedRelease`.
+  `release_date` is the phased release start when there is one, else a released
+  SCHEDULED version's `earliestReleaseDate`; `release_date_source` says which, and both
+  are `None` when Apple's API has no date (released on approval or by hand without a
+  phased release). The raw `release_type`, `earliest_release_date`,
+  `phased_release_state` and `phased_release_start_date` are returned too.
+
+### Fixed
+- `get_app_store_versions()` called `GET /appStoreVersions?filter[app]=...`, which Apple
+  refuses for every key (403 "does not allow 'GET_COLLECTION'"), so it always raised
+  `PermissionError`. It now reads `GET /apps/{id}/appStoreVersions`, follows every page
+  and returns the versions newest first (`createdDate`), since callers such as
+  `get_current_metadata()` take `data[0]` as the latest version. The result is
+  `{"data": [...], "included": [...]}`; Apple's `links` and `meta` are no longer passed
+  through.
+- `get_editable_version(app_id, platform="IOS")` now picks only a version of the given
+  platform in a state Apple lets you edit: PREPARE_FOR_SUBMISSION, DEVELOPER_REJECTED,
+  REJECTED or METADATA_REJECTED (`EDITABLE_APP_STORE_STATES`). It used to count
+  WAITING_FOR_REVIEW and IN_REVIEW, which Apple refuses to edit, and to ignore the
+  platform. The description, keyword and promotional-text updates that use it follow.
+
+### Changed
+- Paged reads stop with `AppStoreConnectError` if Apple's `links.next` leaves
+  `https://api.appstoreconnect.apple.com/` (the bearer token would go with it) or repeats
+  a page already followed.
+- Timestamps are compared as instants whatever their fraction length or offset form
+  (`Z`, `+HH:MM`, `+HHMM`), on every supported Python version.
+
 ## [1.1.0] - 2026-11-28
 
 ### Added

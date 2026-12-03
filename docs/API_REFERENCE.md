@@ -263,6 +263,71 @@ create_app_store_version(
 
 Create a new App Store version.
 
+#### Build Methods
+
+##### get_builds()
+
+```python
+get_builds(app_id: str) -> List[Dict[str, Any]]
+```
+
+Every build uploaded for an app, newest upload first, from `GET /apps/{app_id}/builds`
+(all pages). Works with API keys that cannot read `/builds` directly. That endpoint takes
+no `include`, so a build's marketing version (`1.3.3`) is not returned; use
+`get_app_store_version_builds()` for the build behind each App Store version.
+
+**Returns:** One dict per build with `id`, `build_number` (CFBundleVersion),
+`uploaded_date`, `processing_state` (`PROCESSING`, `FAILED`, `INVALID`, `VALID`),
+`expired`, `expiration_date`, `min_os_version`.
+
+**Raises:** `PermissionError`, `NotFoundError`, `AppStoreConnectError`; `ValidationError`
+for a non-numeric app ID.
+
+```python
+for b in api.get_builds("6760951765")[:5]:
+    print(b["build_number"], b["uploaded_date"], b["processing_state"])
+```
+
+##### get_app_store_version_builds()
+
+```python
+get_app_store_version_builds(app_id: str) -> List[Dict[str, Any]]
+```
+
+Each App Store version, the build attached to it and its release date, newest version
+first, from `GET /apps/{app_id}/appStoreVersions?include=build,appStoreVersionPhasedRelease`
+(all pages).
+
+**Returns:** One dict per version with `version_id`, `version_string`, `platform`,
+`app_store_state`, `created_date`, `build_id`, `build_number`, `build_uploaded_date`,
+`release_type`, `earliest_release_date`, `phased_release_state`,
+`phased_release_start_date`, `release_date` and `release_date_source`.
+The build fields are `None` while no build is attached.
+
+**Release date:** Apple's API has no "released on" field, so `release_date` comes from:
+
+| `release_date_source` | `release_date` is | Accuracy |
+|---|---|---|
+| `"phased_release"` | the phased release's `startDate` | when the version went out; matches the App Store |
+| `"scheduled"` | `earliestReleaseDate` of a released SCHEDULED version with no phased release | the scheduled time; later if approval came after it |
+| `None` | `None` | released on approval or by hand without a phased release: no date available |
+
+```python
+shipped = {
+    v["version_string"]: v["build_number"]
+    for v in api.get_app_store_version_builds("6760951765")
+    if v["app_store_state"] == "READY_FOR_SALE"
+}
+# {"1.3.4": "1", "1.3.3": "10", ...}
+
+latest = next(
+    v for v in api.get_app_store_version_builds("6760951765")
+    if v["app_store_state"] == "READY_FOR_SALE"
+)
+print(latest["version_string"], latest["build_number"], latest["release_date"])
+# 1.3.4 1 2026-11-20T00:01:51Z
+```
+
 ##### get_current_metadata()
 
 ```python
