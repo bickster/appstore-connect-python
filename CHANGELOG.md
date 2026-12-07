@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Customer reviews: `get_customer_reviews` (filter by rating, territory and whether a
+  response is published; sort by date or rating; `max_reviews` to stop paging early),
+  `get_customer_review`, `get_customer_review_response`, `respond_to_customer_review`
+  (creates or overwrites your response; never retried) and
+  `delete_customer_review_response`.
+
 ## [1.2.0] - 2026-12-02
 
 ### Upgrading: behavior changes
