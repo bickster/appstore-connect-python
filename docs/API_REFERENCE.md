@@ -441,6 +441,83 @@ if api.get_version_build(version["version_id"]) is None:
     api.attach_build(version["version_id"], build["id"])
 ```
 
+#### Customer Review Methods
+
+Read an app's written reviews and reply to them. Star-only ratings and the average
+rating are not in this API, and a customer's review can't be removed through it. The
+API key's role must be allowed to see reviews; replying needs a role allowed to respond
+to reviews (Admin, App Manager or Customer Support).
+
+##### get_customer_reviews()
+
+```python
+get_customer_reviews(
+    app_id: str,
+    rating: Optional[Union[int, List[int]]] = None,     # 1 to 5
+    territory: Optional[Union[str, List[str]]] = None,  # "USA", "GBR", ...
+    has_published_response: Optional[bool] = None,
+    sort: str = "-createdDate",                          # createdDate, -rating, rating
+    max_reviews: Optional[int] = None,
+) -> List[Dict]
+```
+
+`GET /apps/{app_id}/customerReviews?include=response`, following pages until there are
+none or `max_reviews` is reached. Without `max_reviews` every review is read, which for a
+popular app can be many requests. Each review is:
+
+```python
+{
+    "id": "00000000-...",
+    "rating": 4,
+    "title": "Great app",
+    "body": "...",
+    "reviewer_nickname": "someone",
+    "created_date": "2026-11-30T10:00:00-08:00",
+    "territory": "USA",
+    "response": None,  # or a response dict, as below
+}
+```
+
+`has_published_response=False` lists reviews with no published response; a response
+still `PENDING_PUBLISH` does not count as published.
+
+##### get_customer_review()
+
+```python
+get_customer_review(review_id: str) -> Dict
+```
+
+One review, as `get_customer_reviews` returns it.
+
+##### Responses to reviews
+
+```python
+get_customer_review_response(review_id: str) -> Optional[Dict]
+respond_to_customer_review(review_id: str, body: str) -> Dict
+delete_customer_review_response(response_id: str) -> None
+```
+
+A response is `{"id", "body", "state", "last_modified_date", "review_id"}`. `state` is
+`PENDING_PUBLISH` until it shows on the App Store, then `PUBLISHED`.
+
+- `get_customer_review_response` reads `GET /customerReviews/{id}/response` and returns
+  `None` when the review has no response.
+- `respond_to_customer_review` sends `POST /customerReviewResponses`. A review has at
+  most one response: Apple overwrites an existing one. It is never retried, so a failed
+  call never posts twice. An empty `body` raises `ValidationError` without a request.
+- `delete_customer_review_response` sends `DELETE /customerReviewResponses/{id}`. It
+  takes the response's id (`review["response"]["id"]`), not the review's.
+
+```python
+unanswered = api.get_customer_reviews(
+    "1134998522", rating=[1, 2], has_published_response=False, max_reviews=50
+)
+for review in unanswered:
+    print(review["rating"], review["title"])
+
+api.respond_to_customer_review(unanswered[0]["id"], "Sorry about that. Fixed in 4.0.5.")
+```
+
 ---
 
 ### ReportProcessor

@@ -118,6 +118,9 @@ RELEASE_TYPES = frozenset({"MANUAL", "AFTER_APPROVAL", "SCHEDULED"})
 # States a phased release can be moved to with update_phased_release.
 PHASED_RELEASE_UPDATE_STATES = frozenset({"ACTIVE", "PAUSED", "COMPLETE"})
 
+# Sort orders GET /apps/{id}/customerReviews accepts (one at a time).
+CUSTOMER_REVIEW_SORTS = frozenset({"rating", "-rating", "createdDate", "-createdDate"})
+
 
 def _parse_ec_private_key(pem: str) -> ec.EllipticCurvePrivateKey:
     """
@@ -165,6 +168,47 @@ def _phased_release_dict(item: Dict[str, Any]) -> Dict[str, Any]:
         "start_date": attributes.get("startDate"),
         "current_day_number": attributes.get("currentDayNumber"),
         "total_pause_duration": attributes.get("totalPauseDuration"),
+    }
+
+
+def _review_response_dict(item: Dict[str, Any]) -> Dict[str, Any]:
+    """A customerReviewResponses resource as a snake_case dict."""
+    attributes = item.get("attributes") or {}
+    return {
+        "id": item.get("id"),
+        "body": attributes.get("responseBody"),
+        "state": attributes.get("state"),
+        "last_modified_date": attributes.get("lastModifiedDate"),
+        "review_id": _related_id(item, "review"),
+    }
+
+
+def _review_dict(item: Dict[str, Any], included: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """
+    A customerReviews resource as a snake_case dict, with its developer response.
+
+    ``included`` is the answer's ``included`` list; the response is looked up there
+    by the review's ``response`` relationship, and is None when there is none.
+    """
+    attributes = item.get("attributes") or {}
+    response_id = _related_id(item, "response")
+    response = next(
+        (
+            _review_response_dict(inc)
+            for inc in included
+            if inc.get("type") == "customerReviewResponses" and inc.get("id") == response_id
+        ),
+        None,
+    )
+    return {
+        "id": item.get("id"),
+        "rating": attributes.get("rating"),
+        "title": attributes.get("title"),
+        "body": attributes.get("body"),
+        "reviewer_nickname": attributes.get("reviewerNickname"),
+        "created_date": attributes.get("createdDate"),
+        "territory": attributes.get("territory"),
+        "response": response if response_id else None,
     }
 
 
@@ -1208,9 +1252,14 @@ class AppStoreConnectAPI:
         response = self._make_request(method="GET", endpoint=endpoint, params=params)
         return self._follow_pages(response)
 
-    def _follow_pages(self, response: requests.Response) -> Dict[str, List[Dict[str, Any]]]:
+    def _follow_pages(
+        self, response: requests.Response, max_items: Optional[int] = None
+    ) -> Dict[str, List[Dict[str, Any]]]:
         """
         Collect ``data`` and ``included`` from ``response`` and every ``links.next`` page.
+
+        With ``max_items``, stops following pages once that many ``data`` items are
+        collected and trims ``data`` to that many (``included`` is kept whole).
 
         Raises ``AppStoreConnectError`` if a next link leaves Apple's API host (the
         bearer token would go with it) or repeats one already followed (it would
@@ -1223,6 +1272,8 @@ class AppStoreConnectAPI:
             body = response.json()
             data.extend(body.get("data") or [])
             included.extend(body.get("included") or [])
+            if max_items is not None and len(data) >= max_items:
+                return {"data": data[:max_items], "included": included}
             next_url = (body.get("links") or {}).get("next")
             if not next_url:
                 return {"data": data, "included": included}
@@ -1595,6 +1646,168 @@ class AppStoreConnectAPI:
             endpoint=f"/betaGroups/{group_id}/relationships/builds",
             data={"data": [{"type": "builds", "id": build_id}]},
         )
+
+    # Customer Review Methods
+
+    def get_customer_reviews(
+        self,
+        app_id: str,
+        rating: Optional[Union[int, List[int]]] = None,
+        territory: Optional[Union[str, List[str]]] = None,
+        has_published_response: Optional[bool] = None,
+        sort: str = "-createdDate",
+        max_reviews: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        An app's customer reviews, with your response to each, newest first by default.
+
+        Reads ``GET /apps/{app_id}/customerReviews?include=response``, following pages
+        until there are none or ``max_reviews`` is reached. Only reviews with text are
+        returned: star-only ratings and the average rating are not in this API.
+
+        Args:
+            app_id: The app's Apple ID (e.g. ``"6760951765"``).
+            rating: Only reviews with this star rating, or any of these (1 to 5).
+            territory: Only reviews from this territory, or any of these, as
+                three-letter codes (``"USA"``, ``"GBR"``).
+            has_published_response: True for reviews you have a published response
+                to, False for reviews without one. A response still
+                ``PENDING_PUBLISH`` does not count as published.
+            sort: ``-createdDate`` (default), ``createdDate``, ``-rating`` or ``rating``.
+            max_reviews: Stop after this many reviews. Without it every page is
+                read, which for a popular app can be many requests.
+
+        Returns:
+            One dict per review::
+
+                {
+                    "id": "00000000-...",
+                    "rating": 4,
+                    "title": "Great app",
+                    "body": "...",
+                    "reviewer_nickname": "someone",
+                    "created_date": "2026-11-30T10:00:00-08:00",
+                    "territory": "USA",
+                    "response": None,  # or the dict get_customer_review_response returns
+                }
+
+        Raises:
+            ValidationError: A bad argument (no request is sent).
+            PermissionError: The API key's role cannot read customer reviews.
+            NotFoundError: No app with this ID.
+        """
+        app_id = validate_app_id(app_id)
+        if sort not in CUSTOMER_REVIEW_SORTS:
+            raise ValidationError(
+                f"sort must be one of {sorted(CUSTOMER_REVIEW_SORTS)}, got {sort!r}"
+            )
+        if max_reviews is not None and max_reviews < 1:
+            raise ValidationError("max_reviews must be 1 or more")
+
+        params: Dict[str, Any] = {
+            "sort": sort,
+            "include": "response",
+            "limit": min(200, max_reviews) if max_reviews else 200,
+        }
+        if rating is not None:
+            ratings = [rating] if isinstance(rating, int) else list(rating)
+            if not ratings or any(
+                isinstance(r, bool) or not isinstance(r, int) or not 1 <= r <= 5 for r in ratings
+            ):
+                raise ValidationError(f"rating must be 1 to 5, or a list of them, got {rating!r}")
+            params["filter[rating]"] = ",".join(str(r) for r in ratings)
+        if territory is not None:
+            territories = [territory] if isinstance(territory, str) else list(territory)
+            if not territories or not all(isinstance(t, str) and t.strip() for t in territories):
+                raise ValidationError(
+                    f"territory must be a territory code or a list of them, got {territory!r}"
+                )
+            params["filter[territory]"] = ",".join(t.strip().upper() for t in territories)
+        if has_published_response is not None:
+            params["exists[publishedResponse]"] = "true" if has_published_response else "false"
+
+        response = self._make_request(
+            method="GET", endpoint=f"/apps/{app_id}/customerReviews", params=params
+        )
+        result = self._follow_pages(response, max_items=max_reviews)
+        return [_review_dict(item, result["included"]) for item in result["data"]]
+
+    def get_customer_review(self, review_id: str) -> Dict[str, Any]:
+        """
+        One customer review with your response, from
+        ``GET /customerReviews/{review_id}?include=response``.
+
+        Returns the same dict as ``get_customer_reviews``.
+        """
+        response = self._make_request(
+            method="GET",
+            endpoint=f"/customerReviews/{review_id}",
+            params={"include": "response"},
+        )
+        body = response.json()
+        return _review_dict(body["data"], body.get("included") or [])
+
+    def get_customer_review_response(self, review_id: str) -> Optional[Dict[str, Any]]:
+        """
+        Your response to a customer review, or None when there is none.
+
+        Reads ``GET /customerReviews/{review_id}/response``; ``data: null`` and 404
+        both mean no response. A 404 can also mean the review id doesn't exist.
+
+        Returns:
+            ``{"id", "body", "state", "last_modified_date", "review_id"}``; ``state`` is
+            ``PENDING_PUBLISH`` until the response shows on the App Store, then
+            ``PUBLISHED``.
+        """
+        try:
+            response = self._make_request(
+                method="GET", endpoint=f"/customerReviews/{review_id}/response"
+            )
+        except NotFoundError:
+            return None
+        item = (response.json() or {}).get("data")
+        return _review_response_dict(item) if item else None
+
+    def respond_to_customer_review(self, review_id: str, body: str) -> Dict[str, Any]:
+        """
+        Publish your response to a customer review, with ``POST /customerReviewResponses``.
+
+        A review has at most one response: if it already has one, Apple overwrites
+        it. The response is ``PENDING_PUBLISH`` at first and appears on the App
+        Store some time later. Not retried on failure, so a failed call never posts
+        twice.
+
+        Returns:
+            The response, as ``get_customer_review_response`` returns it.
+
+        Raises:
+            ValidationError: ``body`` is empty (no request is sent).
+        """
+        if not body or not body.strip():
+            raise ValidationError("body must not be empty")
+        response = self._make_request(
+            method="POST",
+            endpoint="/customerReviewResponses",
+            data={
+                "data": {
+                    "type": "customerReviewResponses",
+                    "attributes": {"responseBody": body},
+                    "relationships": {
+                        "review": {"data": {"type": "customerReviews", "id": review_id}}
+                    },
+                }
+            },
+        )
+        return _review_response_dict(response.json()["data"])
+
+    def delete_customer_review_response(self, response_id: str) -> None:
+        """
+        Delete your response to a review, with ``DELETE /customerReviewResponses/{id}``.
+
+        ``response_id`` is the response's own id (``response["id"]``), not the
+        review's. The response leaves the App Store some time later.
+        """
+        self._make_request(method="DELETE", endpoint=f"/customerReviewResponses/{response_id}")
 
     def update_app_store_version_localization(self, localization_id: str, data: Dict) -> bool:
         """Update App Store version localization (description, keywords, etc.)."""
