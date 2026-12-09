@@ -363,6 +363,24 @@ matched exactly again on the client), or `GET /appStoreVersions/{id}`. Returns
 `appStoreState` when only that is sent), `app_store_state`, `release_type`,
 `earliest_release_date` and `build_id` (the attached build, or `None`).
 
+##### Review submissions
+
+```python
+get_review_submissions(app_id: str, platform: Optional[str] = None, state: Optional[str] = None) -> List[Dict]
+get_app_store_version_review_submission(version_id: str) -> Optional[Dict]
+```
+
+`get_review_submissions` reads every page of `GET /v1/apps/{app_id}/reviewSubmissions`
+with optional platform and submission-state filters. Each dict contains `id`, `state`,
+`submitted_date` and `platform`. Results are newest first, with undated entries last.
+
+Pass the `version_id` from `find_app_store_version` to
+`get_app_store_version_review_submission`. It returns the latest submitted match in
+Apple's recent and current submission listing, with `item_state` for the version
+itself (for example, `APPROVED` or `REJECTED`). It returns `None` if no submitted
+match is available. Apple supplies the submitted date as a timestamp string and the
+review state. The read endpoints have no approval or review completion timestamp.
+
 ##### set_release_type()
 
 ```python

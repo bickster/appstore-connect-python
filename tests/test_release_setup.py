@@ -66,6 +66,133 @@ def version(
     }
 
 
+def review_submission(submission_id, submitted_date, state="COMPLETE"):
+    return {
+        "type": "reviewSubmissions",
+        "id": submission_id,
+        "attributes": {"submittedDate": submitted_date, "state": state, "platform": "IOS"},
+    }
+
+
+def review_item(relationship, resource_type, resource_id, state):
+    return {
+        "type": "reviewSubmissionItems",
+        "attributes": {"state": state},
+        "relationships": {relationship: {"data": {"type": resource_type, "id": resource_id}}},
+    }
+
+
+class TestReviewSubmissions:
+    def test_list_filters_and_sorts_across_pages(self, api):
+        url = f"{BASE}/apps/{APP_ID}/reviewSubmissions?cursor=2"
+        earlier = "2026-12-02T03:00:00Z"
+        later = "2026-12-01T22:00:00-08:00"
+        pages = [
+            response({"data": [review_submission("earlier", earlier)], "links": {"next": url}}),
+            response({"data": [{"id": "undated"}, review_submission("later", later)]}),
+        ]
+        with patch.object(api, "_make_request", side_effect=pages) as req:
+            submissions = api.get_review_submissions(APP_ID, platform="IOS", state="COMPLETE")
+        assert submissions == [
+            {"id": "later", "submitted_date": later, "state": "COMPLETE", "platform": "IOS"},
+            {"id": "earlier", "submitted_date": earlier, "state": "COMPLETE", "platform": "IOS"},
+            {"id": "undated", "submitted_date": None, "state": None, "platform": None},
+        ]
+        assert req.call_args_list[0].kwargs == {
+            "method": "GET",
+            "endpoint": f"/apps/{APP_ID}/reviewSubmissions",
+            "params": {"limit": 200, "filter[platform]": "IOS", "filter[state]": "COMPLETE"},
+        }
+        req.assert_called_with(method="GET", url=url)
+
+    def test_list_empty(self, api):
+        with patch.object(api, "_make_request", return_value=response({"data": []})):
+            assert api.get_review_submissions(APP_ID) == []
+
+    @pytest.fixture
+    def version_response(self):
+        item = version("v1", "4.0.4")
+        item["relationships"]["app"] = {"data": {"type": "apps", "id": APP_ID}}
+        return response({"data": item})
+
+    def test_version_uses_most_recent_matching_submission(self, api, version_response):
+        submitted = "2026-12-02T03:00:00Z"
+        item_page = f"{BASE}/reviewSubmissions/resubmitted/items?cursor=2"
+        pages = [
+            version_response,
+            response(
+                {
+                    "data": [
+                        review_submission("rejected", "2026-12-01T03:00:00Z", "UNRESOLVED_ISSUES"),
+                        review_submission("resubmitted", submitted, "UNRESOLVED_ISSUES"),
+                        review_submission("event", "2026-12-03T03:00:00Z"),
+                    ]
+                }
+            ),
+            response({"data": [review_item("appEvent", "appEvents", "v1", "APPROVED")]}),
+            response(
+                {
+                    "data": [
+                        review_item(
+                            "appCustomProductPageVersion",
+                            "appCustomProductPageVersions",
+                            "v1",
+                            "REJECTED",
+                        )
+                    ],
+                    "links": {"next": item_page},
+                }
+            ),
+            response(
+                {"data": [review_item("appStoreVersion", "appStoreVersions", "v1", "ACCEPTED")]}
+            ),
+        ]
+        with patch.object(api, "_make_request", side_effect=pages) as req:
+            submission = api.get_app_store_version_review_submission("v1")
+        assert submission == {
+            "id": "resubmitted",
+            "state": "UNRESOLVED_ISSUES",
+            "submitted_date": submitted,
+            "platform": "IOS",
+            "item_state": "ACCEPTED",
+        }
+        assert req.call_args_list[0].kwargs == {
+            "method": "GET",
+            "endpoint": "/appStoreVersions/v1",
+            "params": {"include": "app"},
+        }
+        assert req.call_args_list[3].kwargs == {
+            "method": "GET",
+            "endpoint": "/reviewSubmissions/resubmitted/items",
+            "params": {"include": "appStoreVersion", "limit": 200},
+        }
+        req.assert_called_with(method="GET", url=item_page)
+
+    @pytest.mark.parametrize(
+        "submissions",
+        [
+            [],
+            [review_submission("draft", None, "READY_FOR_REVIEW")],
+            [review_submission("other", "2026-12-02T03:00:00Z")],
+        ],
+    )
+    def test_version_without_submitted_match(self, api, version_response, submissions):
+        pages = [version_response, response({"data": submissions})]
+        if submissions and submissions[0]["id"] == "other":
+            pages.append(
+                response(
+                    {
+                        "data": [
+                            review_item("appStoreVersion", "appStoreVersions", "v2", "REJECTED")
+                        ],
+                    }
+                )
+            )
+        with patch.object(api, "_make_request", side_effect=pages) as req:
+            assert api.get_app_store_version_review_submission("v1") is None
+        assert req.call_count == len(pages)
+
+
 class TestFindAppStoreVersion:
     def test_find_matches_version_and_platform_exactly(self, api):
         body = {

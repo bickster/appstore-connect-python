@@ -171,6 +171,17 @@ def _phased_release_dict(item: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _review_submission_dict(item: Dict[str, Any]) -> Dict[str, Any]:
+    """A reviewSubmissions resource as a snake_case dict."""
+    attributes = item.get("attributes") or {}
+    return {
+        "id": item.get("id"),
+        "state": attributes.get("state"),
+        "submitted_date": attributes.get("submittedDate"),
+        "platform": attributes.get("platform"),
+    }
+
+
 def _review_response_dict(item: Dict[str, Any]) -> Dict[str, Any]:
     """A customerReviewResponses resource as a snake_case dict."""
     attributes = item.get("attributes") or {}
@@ -1056,6 +1067,66 @@ class AppStoreConnectAPI:
             params={"include": "build"},
         )
         return _version_dict(response.json()["data"])
+
+    def get_review_submissions(
+        self, app_id: str, platform: Optional[str] = None, state: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """
+        List an app's review submissions from ``GET /v1/apps/{app_id}/reviewSubmissions``.
+
+        Fetches every page, with optional Apple ``filter[platform]`` and ``filter[state]``
+        values. Returns dicts with ``id``, ``state``, ``submitted_date`` and ``platform``,
+        sorted by submission date newest first. Missing values are None and undated
+        submissions sort last. Apple supplies the submission state and submitted date,
+        but no approval or review completion date on the submission.
+        """
+        app_id = validate_app_id(app_id)
+        params: Dict[str, Any] = {"limit": 200}
+        if platform is not None:
+            params["filter[platform]"] = platform
+        if state is not None:
+            params["filter[state]"] = state
+        result = self._get_all_pages(f"/apps/{app_id}/reviewSubmissions", params=params)
+        submissions = [_review_submission_dict(item) for item in result["data"]]
+        return sorted(
+            submissions, key=lambda item: _sortable_timestamp(item["submitted_date"]), reverse=True
+        )
+
+    def get_app_store_version_review_submission(self, version_id: str) -> Optional[Dict[str, Any]]:
+        """
+        Return the latest review submission Apple lists for an App Store version.
+
+        Reads ``GET /v1/appStoreVersions/{version_id}?include=app`` to find the app,
+        ``GET /v1/apps/{app_id}/reviewSubmissions`` for the submissions, and
+        ``GET /v1/reviewSubmissions/{id}/items`` to match the item's ``appStoreVersion``.
+        Returns the same fields as ``get_review_submissions`` plus ``item_state``, the
+        version item's review state. Returns None if no submitted match is available
+        in Apple's listing of recent and current submissions.
+
+        Apple supplies the submitted date and item state, but no approval or review
+        completion date on the submission, item, or version. Webhook state changes
+        have timestamps in their event payloads.
+        """
+        response = self._make_request(
+            method="GET",
+            endpoint=f"/appStoreVersions/{version_id}",
+            params={"include": "app"},
+        )
+        app_id = _related_id(response.json()["data"], "app")
+        if app_id is None:
+            raise AppStoreConnectError("App Store version response is missing its app relationship")
+
+        for submission in self.get_review_submissions(app_id):
+            if submission["state"] == "READY_FOR_REVIEW" and submission["submitted_date"] is None:
+                continue
+            items = self._get_all_pages(
+                f"/reviewSubmissions/{submission['id']}/items",
+                params={"include": "appStoreVersion", "limit": 200},
+            )
+            for item in items["data"]:
+                if _related_id(item, "appStoreVersion") == version_id:
+                    return {**submission, "item_state": (item.get("attributes") or {}).get("state")}
+        return None
 
     def set_release_type(
         self,
