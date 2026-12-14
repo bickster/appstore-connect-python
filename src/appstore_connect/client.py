@@ -733,7 +733,12 @@ class AppStoreConnectAPI:
         try:
             with gzip.GzipFile(fileobj=io.BytesIO(response.content)) as gz:
                 df = pd.read_csv(  # type: ignore[call-overload]
-                    gz, sep="\t", engine="python", dtype=dtype
+                    gz,
+                    sep="\t",
+                    engine="python",
+                    dtype=dtype,
+                    keep_default_na=False,
+                    na_values=[""],
                 )
         except Exception as e:
             raise AppStoreConnectError(f"Failed to parse report data: {e}")
@@ -782,7 +787,9 @@ class AppStoreConnectAPI:
 
         try:
             with gzip.GzipFile(fileobj=io.BytesIO(response.content)) as gz:
-                df = pd.read_csv(gz, sep="\t", engine="python")  # type: ignore[call-overload]
+                df = pd.read_csv(  # type: ignore[call-overload]
+                    gz, sep="\t", engine="python", keep_default_na=False, na_values=[""]
+                )
             return df  # type: ignore[no-any-return]
         except Exception as e:
             raise AppStoreConnectError(f"Failed to parse financial report: {e}")

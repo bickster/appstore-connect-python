@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.1] - 2026-12-14
+
+### Fixed
+- Sales, subscription, subscription-event, subscriber, and financial reports
+  preserve strings such as `NA` (Namibia), `N/A`, `None`, and `null` as text
+  instead of converting them to NaN. Empty fields still parse as NaN, single
+  spaces are preserved, and numeric columns still infer numeric types.
+
 ## [1.4.0] - 2026-12-09
 
 ### Added

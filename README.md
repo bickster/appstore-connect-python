@@ -125,6 +125,12 @@ revenue_change = comparison['changes']['total_revenue']['change_percent']
 print(f"Revenue Change: {revenue_change:+.1f}%")
 ```
 
+Sales, subscription, subscription-event, subscriber, and financial reports
+return values such as `NA` (Namibia), `N/A`, `None`, and `null` as text.
+Empty fields still become NaN, and a single space is preserved as text. Numeric
+columns still infer numeric types by default. Sales reports also preserve these
+strings when you pass `dtype=str`.
+
 ### App Metadata Management
 ```python
 from appstore_connect import create_metadata_manager

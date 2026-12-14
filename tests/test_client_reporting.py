@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 
 from appstore_connect.client import AppStoreConnectAPI
 from appstore_connect.exceptions import AppStoreConnectError
+from appstore_connect.reports import ReportProcessor
 
 
 @pytest.fixture
@@ -515,3 +516,88 @@ class TestReportVersionMapping:
         with gzip.GzipFile(fileobj=buf, mode="wb") as gz:
             gz.write(content.encode("utf-8"))
         return buf.getvalue()
+
+
+@pytest.mark.parametrize("dtype", [None, str])
+def test_sales_report_preserves_namibia_and_literal_text(api_client, dtype):
+    tsv = (
+        "Country Code\tTitle\tPromo Code\tSKU\tUnits\tDeveloper Proceeds\tCustomer Price\n"
+        "US\tNone\tN/A\t \t2\t0.70\t1.99\n"
+        "NA\tnull\tNaN\t\t3\t\t2.99\n"
+    )
+    response = Mock(status_code=200, content=gzip.compress(tsv.encode("utf-8")))
+    with patch.object(api_client, "_make_request", return_value=response):
+        report = api_client.get_sales_report(date(2026, 12, 1), dtype=dtype)
+
+    assert report["Country Code"].tolist() == ["US", "NA"]
+    assert report["Title"].tolist() == ["None", "null"]
+    assert report["Promo Code"].tolist() == ["N/A", "NaN"]
+    assert report.at[0, "SKU"] == " "
+    assert pd.isna(report.at[1, "SKU"])
+    assert pd.isna(report.at[1, "Developer Proceeds"])
+
+    if dtype is str:
+        assert report["Units"].tolist() == ["2", "3"]
+        assert report.at[0, "Developer Proceeds"] == "0.70"
+        assert report["Customer Price"].tolist() == ["1.99", "2.99"]
+    else:
+        assert pd.api.types.is_integer_dtype(report["Units"])
+        assert pd.api.types.is_float_dtype(report["Developer Proceeds"])
+        assert pd.api.types.is_float_dtype(report["Customer Price"])
+
+
+def test_subscription_event_report_preserves_namibia_in_country(api_client):
+    tsv = "Country\tSubscription Name\tEvent\nUS\tNone\tSubscribe\nNA\tN/A\tRenew\n"
+    response = Mock(status_code=200, content=gzip.compress(tsv.encode("utf-8")))
+    with patch.object(api_client, "_make_request", return_value=response) as request:
+        report = api_client.get_subscription_event_report(date(2026, 12, 1))
+
+    assert request.call_args.kwargs["params"]["filter[reportType]"] == "SUBSCRIPTION_EVENT"
+    assert report["Country"].tolist() == ["US", "NA"]
+    assert report["Subscription Name"].tolist() == ["None", "N/A"]
+
+
+def test_financial_report_preserves_country_of_sale_and_literal_text(api_client):
+    tsv = (
+        "Country of Sale\tTitle\tPromo Code\tVendor Identifier\tQuantity"
+        "\tPartner Share\tCustomer Price\n"
+        "US\tNone\tN/A\t \t2\t0.70\t1.99\n"
+        "NA\tnull\tNaN\t\t-3\t\t2.99\n"
+    )
+    response = Mock(status_code=200, content=gzip.compress(tsv.encode("utf-8")))
+    with patch.object(api_client, "_make_request", return_value=response):
+        report = api_client.get_financial_report(2026, 11)
+
+    assert report["Country of Sale"].tolist() == ["US", "NA"]
+    assert report["Title"].tolist() == ["None", "null"]
+    assert report["Promo Code"].tolist() == ["N/A", "NaN"]
+    assert report.at[0, "Vendor Identifier"] == " "
+    assert pd.isna(report.at[1, "Vendor Identifier"])
+    assert pd.isna(report.at[1, "Partner Share"])
+    assert pd.api.types.is_integer_dtype(report["Quantity"])
+    assert report["Quantity"].tolist() == [2, -3]
+    assert pd.api.types.is_float_dtype(report["Partner Share"])
+    assert pd.api.types.is_float_dtype(report["Customer Price"])
+
+
+def test_country_helpers_include_namibia_and_skip_empty_countries(api_client):
+    tsv = (
+        "Apple Identifier\tCountry Code\tUnits\tDeveloper Proceeds\n"
+        "123456\tUS\t2\t1.00\n"
+        "123456\tNA\t3\t1.50\n"
+        "123456\t\t4\t2.00\n"
+    )
+    response = Mock(status_code=200, content=gzip.compress(tsv.encode("utf-8")))
+    with patch.object(api_client, "_make_request", return_value=response):
+        report = api_client.get_sales_report(date(2026, 12, 1))
+
+    processor = ReportProcessor(api_client)
+    with patch.object(api_client, "fetch_multiple_days", return_value={"sales": [report]}):
+        summary = processor.get_sales_summary()
+
+    assert summary["summary"]["countries"] == 2
+    assert summary["by_app"]["123456"]["countries"] == 2
+    assert summary["by_country"]["NA"] == {"units": 3, "revenue": 1.5, "apps": 1}
+    assert set(summary["by_country"]) == {"US", "NA"}
+    aggregates = processor._aggregate_by_country(report).set_index("Country Code")
+    assert aggregates["Units"].to_dict() == {"NA": 3, "US": 2}
