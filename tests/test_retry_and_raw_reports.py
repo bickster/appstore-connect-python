@@ -404,3 +404,71 @@ class TestGetSalesReportOptions:
         params = req.call_args.kwargs["params"]
         assert params["filter[frequency]"] == "WEEKLY"
         assert params["filter[reportDate]"] == "2026-11-22"  # the Sunday starting that week
+
+
+class TestFetchMultipleDaysStrict:
+    def _report(self):
+        return ok(gzip.compress(SALES_TSV.encode()))
+
+    def test_date_range_strict_raises_after_persistent_500(self, retry_sleep):
+        client = make_client(max_retries=2)
+        with patch("requests.request", return_value=make_response(500, b"boom")) as req:
+            with pytest.raises(AppStoreConnectError, match="API Error 500"):
+                client.fetch_multiple_days(
+                    start_date=date(2026, 11, 27),
+                    end_date=date(2026, 11, 27),
+                    strict=True,
+                )
+        assert req.call_count == 3  # 1 initial attempt + 2 retries
+
+    def test_date_range_strict_treats_404_as_no_report_without_retrying(self, retry_sleep):
+        client = make_client(max_retries=2)
+        responses = [self._report(), make_response(404), make_response(404)]
+        with patch("requests.request", side_effect=responses) as req:
+            results = client.fetch_multiple_days(
+                start_date=date(2026, 11, 27),
+                end_date=date(2026, 11, 27),
+                strict=True,
+            )
+        assert req.call_count == 3
+        assert len(results["sales"]) == 1
+        assert results["subscriptions"] == []
+        assert results["subscription_events"] == []
+
+    def test_date_range_strict_raises_after_persistent_timeout(self, retry_sleep):
+        client = make_client(max_retries=2)
+        with patch("requests.request", side_effect=requests.exceptions.ReadTimeout("slow")) as req:
+            with pytest.raises(AppStoreConnectError, match="Request failed"):
+                client.fetch_multiple_days(
+                    start_date=date(2026, 11, 27),
+                    end_date=date(2026, 11, 27),
+                    strict=True,
+                )
+        assert req.call_count == 3
+
+    def test_date_range_non_strict_logs_500_but_not_404(self, retry_sleep, caplog):
+        client = make_client(max_retries=0)
+        responses = [self._report(), make_response(404), make_response(500, b"boom")]
+        with caplog.at_level(logging.WARNING):
+            with patch("requests.request", side_effect=responses):
+                results = client.fetch_multiple_days(
+                    start_date=date(2026, 11, 27),
+                    end_date=date(2026, 11, 27),
+                )
+        assert len(results["sales"]) == 1
+        assert results["subscriptions"] == []
+        assert results["subscription_events"] == []
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert any("SUBSCRIPTION_EVENT" in msg for msg in warnings)
+        assert not any("SUBSCRIPTION for" in msg for msg in warnings)
+
+    def test_optimized_strict_raises_on_500_and_skips_404(self, retry_sleep):
+        client = make_client(max_retries=0)
+        responses = [self._report(), make_response(404), make_response(404)]
+        with patch("requests.request", side_effect=responses):
+            ok_results = client.fetch_multiple_days(days=1, strict=True)
+        assert len(ok_results["sales"]) == 1
+
+        with patch("requests.request", return_value=make_response(500, b"boom")):
+            with pytest.raises(AppStoreConnectError, match="API Error 500"):
+                client.fetch_multiple_days(days=1, strict=True)

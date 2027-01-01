@@ -188,7 +188,9 @@ GET requests are retried with exponential backoff and jitter after a connection 
 (including a connection reset), a timeout, or HTTP 429/500/502/503/504. On 429 and 503 a
 `Retry-After` header sets the wait. 401, 403, 404 and other 4xx responses are never
 retried, and neither are POST or PATCH requests. Each retry is logged at WARNING. When the
-retries run out, the same exceptions are raised as before.
+retries run out, the same exceptions are raised as before. Pass `strict=True` to
+`fetch_multiple_days()` to propagate non-404 errors instead of logging a warning and returning
+a partial date range.
 
 ```python
 client = AppStoreConnectAPI(
