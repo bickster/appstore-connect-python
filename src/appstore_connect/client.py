@@ -812,11 +812,17 @@ class AppStoreConnectAPI:
             frequency="DAILY",
         )
 
+    @staticmethod
+    def _is_not_found(exc: Exception) -> bool:
+        """True when an error represents an HTTP 404 (no report for that period)."""
+        return isinstance(exc, NotFoundError) or "404" in str(exc)
+
     def fetch_multiple_days(
         self,
         days: int = 30,
         start_date: Optional[date] = None,
         end_date: Optional[date] = None,
+        strict: bool = False,
     ) -> Dict[str, List[pd.DataFrame]]:
         """
         Fetch reports for multiple days using optimized frequency selection.
@@ -825,15 +831,26 @@ class AppStoreConnectAPI:
             days: Number of days to fetch (counting backwards from today)
             start_date: Optional start date (overrides days if both dates provided)
             end_date: Optional end date (overrides days if both dates provided)
+            strict: When True, re-raise non-404 errors (after retries are exhausted)
+                instead of logging a warning and returning partial results.
 
         Returns:
             Dictionary with report types as keys and lists of DataFrames as values
         """
         if start_date and end_date:
+            if strict:
+                return self._fetch_date_range(start_date, end_date, strict=True)
             return self._fetch_date_range(start_date, end_date)
+        if strict:
+            return self._fetch_multiple_days_optimized(days, strict=True)
         return self._fetch_multiple_days_optimized(days)
 
-    def _fetch_date_range(self, start_date: date, end_date: date) -> Dict[str, List[pd.DataFrame]]:
+    def _fetch_date_range(
+        self,
+        start_date: date,
+        end_date: date,
+        strict: bool = False,
+    ) -> Dict[str, List[pd.DataFrame]]:
         """Fetch reports for a specific date range."""
         results: Dict[str, List[pd.DataFrame]] = {
             "sales": [],
@@ -854,14 +871,20 @@ class AppStoreConnectAPI:
                         }[report_type]
                         results[key].append(df)
                 except Exception as e:
-                    if "404" not in str(e):
+                    if not self._is_not_found(e):
+                        if strict:
+                            raise
                         logging.warning(f"Error fetching {report_type} for {current_date}: {e}")
 
             current_date += timedelta(days=1)
 
         return results
 
-    def _fetch_multiple_days_optimized(self, days: int = 30) -> Dict[str, List[pd.DataFrame]]:
+    def _fetch_multiple_days_optimized(
+        self,
+        days: int = 30,
+        strict: bool = False,
+    ) -> Dict[str, List[pd.DataFrame]]:
         """Fetch reports using smart frequency selection to minimize API calls."""
         results: Dict[str, List[pd.DataFrame]] = {
             "sales": [],
@@ -890,15 +913,21 @@ class AppStoreConnectAPI:
                         ("SUBSCRIPTION", "subscriptions"),
                         ("SUBSCRIPTION_EVENT", "subscription_events"),
                     ]:
-                        df = self.get_sales_report(
-                            current_date, report_type=report_type, frequency="DAILY"
-                        )
+                        try:
+                            df = self.get_sales_report(
+                                current_date, report_type=report_type, frequency="DAILY"
+                            )
+                        except NotFoundError:
+                            continue
                         if not df.empty:
                             df["report_date"] = current_date
                             df["frequency"] = "DAILY"
                             results[result_key].append(df)
                 except Exception as e:
-                    logging.warning(f"Error fetching daily data for {current_date}: {e}")
+                    if not self._is_not_found(e):
+                        if strict:
+                            raise
+                        logging.warning(f"Error fetching daily data for {current_date}: {e}")
 
                 current_date += timedelta(days=1)
 
@@ -917,19 +946,25 @@ class AppStoreConnectAPI:
                             ("SUBSCRIPTION", "subscriptions"),
                             ("SUBSCRIPTION_EVENT", "subscription_events"),
                         ]:
-                            df = self.get_sales_report(
-                                current_sunday,
-                                report_type=report_type,
-                                frequency="WEEKLY",
-                            )
+                            try:
+                                df = self.get_sales_report(
+                                    current_sunday,
+                                    report_type=report_type,
+                                    frequency="WEEKLY",
+                                )
+                            except NotFoundError:
+                                continue
                             if not df.empty:
                                 df["report_date"] = current_sunday
                                 df["frequency"] = "WEEKLY"
                                 results[result_key].append(df)
                     except Exception as e:
-                        logging.warning(
-                            f"Error fetching weekly data for week of {current_sunday}: {e}"
-                        )
+                        if not self._is_not_found(e):
+                            if strict:
+                                raise
+                            logging.warning(
+                                f"Error fetching weekly data for week of {current_sunday}: {e}"
+                            )
 
                     current_sunday += timedelta(days=7)
 
